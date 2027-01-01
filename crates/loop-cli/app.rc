@@ -1,0 +1,5 @@
+// Win32 icon resource for loop.exe (Explorer, taskbar).
+// The icon is the Loop brand mark from assets/icon.ico (16-256 px, 32 bpp),
+// matching design/loop-visual-refresh. The path is resolved by rc.exe relative
+// to the crate root, which is the build script's working directory.
+1 ICON "../../assets/icon.ico"

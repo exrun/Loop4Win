@@ -1,0 +1,13 @@
+# Build output
+/target
+dist/
+*.pdb
+
+# Local agent / editor state (never publish)
+/.pi/
+/.vscode/
+/.idea/
+*.tmp
+*.bak
+*.log
+.DS_Store

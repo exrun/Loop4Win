@@ -1,0 +1,22 @@
+[package]
+name = "loop-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Loop4Win per-user installer"
+
+[[bin]]
+name = "Loop4WinSetup"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { workspace = true }
+loop-win = { path = "../loop-win" }
+
+[build-dependencies]
+embed-resource = "3"
+
+[lints]
+workspace = true

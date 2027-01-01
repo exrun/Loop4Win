@@ -1,0 +1,9 @@
+# Link the MSVC C runtime statically into every binary built for this
+# workspace. Loop4Win.exe, loop.exe and Loop4WinSetup.exe must run on a clean
+# Windows 10/11 install that has no Visual C++ Redistributable (VCRUNTIME140.dll
+# / MSVCP140.dll) and rely only on inbox OS DLLs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
