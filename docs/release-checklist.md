@@ -52,10 +52,10 @@ by the batch gate owner.
       `loop 0.1.0`).
 - [x] Release-profile artifacts: `cargo build --release -p loop-app -p loop-cli`
       followed by `pwsh -NoProfile -File scripts/package.ps1 -SkipBuild` produced
-      `dist/Loop4Win-0.1.0.zip` (4,868,885 bytes, SHA-256
-      `9862ab01eaf87a5fb763a3c81c0fa79e19cb93f32276adaa62e517fd57e23434`) and
-      `dist/Loop4WinSetup-0.1.0.exe` (16,225,792 bytes, SHA-256
-      `df91f33c766041f37f126b958d3a49a92f6f25f3f1f430d5f11dbf2b8a6375e4`).
+      `dist/Loop4Win-0.1.0.zip` (4,959,300 bytes, SHA-256
+      `e4dbdb77caf2a55d649961918d0f303777dbc6e142db77dbaadfc90ce7b85311`) and
+      `dist/Loop4WinSetup-0.1.0.exe` (17,350,144 bytes, SHA-256
+      `ef6f347064913ddb70c943a7afbffd6284f31b447f33df71b95957b8ee20959b`).
       PE subsystem check: `Loop4Win.exe` = 2 (GUI), `Loop4WinSetup.exe` = 2 (GUI),
       `loop.exe` = 3 (console). The zip and the embedded installer payload both
       carry the same `Loop4Win.exe` / `loop.exe` / scripts; scratch install/uninstall
@@ -70,6 +70,12 @@ by the batch gate owner.
       needs no Visual C++ Redistributable. The installer launches to its UI
       (`Loop4Win 安装程序`) and `loop.exe --version` prints `loop 0.1.0` from the
       extracted zip.
+- [x] Executable icon resources: `crates/loop-setup/app.rc`, `crates/loop-app/app.rc`
+      and `crates/loop-cli/app.rc` embed `assets/icon.ico` (Loop brand mark,
+      16–256 px) via `embed-resource` in each crate's `build.rs`. `dumpbin
+      /headers` shows a `.rsrc` section and `ExtractAssociatedIcon` returns the
+      lilac `#B65CEB` mark for `Loop4WinSetup.exe`, `Loop4Win.exe` and `loop.exe`.
+      No manifest is added by the resource step (DPI/UAC behaviour unchanged).
 
 ## 4. Install / upgrade / uninstall (scratch user directory)
 

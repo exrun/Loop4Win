@@ -52,6 +52,10 @@ Version 0.1.0 is the release candidate of the P0/P1/P2 feature set described in
   installing on a fresh Windows 10/11 system no longer fails with a missing
   `VCRUNTIME140.dll` (no Visual C++ Redistributable required). `scripts/package.ps1`
   fails the build if any packaged executable still references `VCRUNTIME140`/`MSVCP140`.
+- **Executable icons**: `Loop4WinSetup.exe`, `Loop4Win.exe` and `loop.exe` embed
+  `assets/icon.ico` (Loop brand mark, 16–256 px) as a Win32 icon resource via
+  `embed-resource` and per-crate `app.rc` build scripts, so Explorer, the taskbar
+  and Alt+Tab show the app icon instead of the generic executable icon.
 - **Installers**: per-user program directory `%LOCALAPPDATA%\Programs\Loop4Win` (derived
   from the current account, no admin rights); data remains under `%APPDATA%\Loop4Win`
   (`settings.json`, state, `logs\`, `updates\`). Both `scripts/install.ps1` and the

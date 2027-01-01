@@ -32,14 +32,19 @@ Current artifacts:
 
 | Artifact | Size | SHA-256 |
 |---|---|---|
-| `Loop4Win-0.1.0.zip` | 4,868,885 bytes | `9862ab01eaf87a5fb763a3c81c0fa79e19cb93f32276adaa62e517fd57e23434` |
-| `Loop4WinSetup-0.1.0.exe` | 16,225,792 bytes | `df91f33c766041f37f126b958d3a49a92f6f25f3f1f430d5f11dbf2b8a6375e4` |
+| `Loop4Win-0.1.0.zip` | 4,959,300 bytes | `e4dbdb77caf2a55d649961918d0f303777dbc6e142db77dbaadfc90ce7b85311` |
+| `Loop4WinSetup-0.1.0.exe` | 17,350,144 bytes | `ef6f347064913ddb70c943a7afbffd6284f31b447f33df71b95957b8ee20959b` |
 
 All three executables (`Loop4Win.exe`, `loop.exe`, `Loop4WinSetup.exe`) are built with
 the MSVC C runtime linked statically (`.cargo/config.toml` sets
 `-C target-feature=+crt-static`), so they run on a clean Windows 10/11 install without
 the Visual C++ Redistributable (`VCRUNTIME140.dll` / `MSVCP140.dll`). `scripts/package.ps1`
 verifies the built binaries no longer reference those DLLs and fails the build otherwise.
+
+Each executable also carries `assets/icon.ico` as its Win32 icon resource (crate
+`app.rc` compiled by `embed-resource` from the crate `build.rs`), so Explorer,
+the taskbar and Alt+Tab show the Loop brand mark for `Loop4WinSetup.exe`,
+`Loop4Win.exe` and `loop.exe`.
 
 ## 2. Create the repository and push the source
 
