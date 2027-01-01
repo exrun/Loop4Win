@@ -12,6 +12,8 @@ pub mod onboarding;
 mod paths;
 /// Settings window (`M5-1`/`M5-7`/`M5-10`, `docs/09` U-12/U-10).
 pub mod settings;
+/// Interactive startup update flow (check → prompt → install → restart).
+pub mod update_flow;
 /// GitHub Releases updater (`M6-3`, `docs/06` §12).
 pub mod updater;
 
@@ -74,7 +76,10 @@ fn run() -> anyhow::Result<()> {
     let mut start_hidden = false;
     let mut as_settings = false;
     let mut url: Option<String> = None;
-    for arg in &args {
+    let mut wait_pid: Option<u32> = None;
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        index += 1;
         match arg.as_str() {
             "--daemon" => as_daemon = true,
             "--start-hidden" => start_hidden = true,
@@ -82,6 +87,16 @@ fn run() -> anyhow::Result<()> {
             // `--first-run` forces the onboarding wizard (`docs/09` U-13) and
             // then opens the settings window like `--settings`.
             "--first-run" => as_settings = true,
+            // `--wait-pid <PID>`: wait for the previous daemon to exit and
+            // release the single-instance mutex before acquiring it (used by
+            // the daemon restart after an installed update). Invalid or
+            // missing values are ignored.
+            "--wait-pid" => {
+                if let Some(pid) = args.get(index).and_then(|value| value.parse::<u32>().ok()) {
+                    wait_pid = Some(pid);
+                    index += 1;
+                }
+            }
             other if other.starts_with("loop://") => url = Some(other.to_string()),
             other if other.ends_with("/reload") || other == "reload" => url = Some("reload".into()),
             _ => {}
@@ -91,7 +106,35 @@ fn run() -> anyhow::Result<()> {
     if as_daemon {
         init_logging()?;
         tracing::info!("Loop4Win starting (daemon, start_hidden={start_hidden})");
-        let instance = match loop_win::single_instance::acquire() {
+        // Update restart: the previous daemon is still shutting down and holds
+        // the single-instance mutex; wait for it to exit before acquiring it.
+        if let Some(pid) = wait_pid
+            && !loop_win::wait_for_process_exit(pid, 30_000)
+        {
+            tracing::warn!(
+                pid,
+                "the previous Loop4Win daemon did not exit within 30s; retrying the instance mutex"
+            );
+        }
+        let instance = if wait_pid.is_some() {
+            // The previous daemon may exit just after the wait timeout (or
+            // OpenProcess may have been denied transiently). Retry the mutex
+            // for another 30s instead of exiting immediately and leaving no
+            // daemon behind after a successful update.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if let Some(guard) = loop_win::single_instance::acquire() {
+                    break Some(guard);
+                }
+                if std::time::Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        } else {
+            loop_win::single_instance::acquire()
+        };
+        let instance = match instance {
             Some(guard) => guard,
             None => {
                 tracing::info!("another Loop4Win daemon instance is already running; exiting");
@@ -144,7 +187,12 @@ fn run() -> anyhow::Result<()> {
             onboarding::run_onboarding(&path)?;
         }
         if let Err(error) = forward_to_daemon("internal/reload") {
-            anyhow::bail!("could not start the Loop daemon: {error:#}");
+            anyhow::bail!("could not start the Loop4Win daemon: {error:#}");
+        }
+        // A manual launch also schedules a fresh delayed update check in a
+        // resident daemon (deduplicated when the daemon just started).
+        if let Err(error) = forward_to_daemon("internal/update-check") {
+            tracing::debug!("could not request the startup update check: {error:#}");
         }
         return Ok(());
     }
@@ -163,7 +211,9 @@ fn run() -> anyhow::Result<()> {
         // the daemon is running, so the trigger key works immediately and the
         // tray icon is present even when the user closed it earlier.
         if let Err(error) = forward_to_daemon("internal/reload") {
-            tracing::warn!("could not ensure the Loop daemon is running: {error:#}");
+            tracing::warn!("could not ensure the Loop4Win daemon is running: {error:#}");
+        } else if let Err(error) = forward_to_daemon("internal/update-check") {
+            tracing::debug!("could not request the startup update check: {error:#}");
         }
         // `docs/09` U-12: the settings window (`crate::settings::open_settings`,
         // lane L1).

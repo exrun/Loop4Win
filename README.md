@@ -38,9 +38,12 @@ Window management made elegant: hold a trigger key, move the mouse, arrange wind
   gradients. Corner radius/thickness sliders and high-contrast mode still work.
 - **Tray icon, autostart, stashing, window snapping**, configurable trigger delay,
   excluded apps and more — the full `settings.json` model of the upstream app.
-- **Non-elevated self-update** — GitHub Releases check (`updatesEnabled`,
-  `automaticallyUpdate`, `includeDevelopmentVersions`), `sha256:` verification and a
-  staged self-replace under `%APPDATA%\Loop4Win\updates` (no administrator helper).
+- **Non-elevated self-update** — checks GitHub Releases 10 seconds after startup
+  (manual or login launch), prompts **Yes** / **Cancel** in the UI language when a newer
+  version exists, verifies `sha256:`, stages under `%APPDATA%\Loop4Win\updates`,
+  replaces the running binaries without elevation and restarts into the new version.
+  Settings: `updatesEnabled`, `automaticallyUpdate` (install without asking),
+  `includeDevelopmentVersions`.
 
 ## Install (installer exe or release archive)
 
@@ -123,16 +126,22 @@ pwsh -NoProfile -File scripts/package.ps1          # dist/Loop4Win-<version>.zip
 `crates/loop-app/src/updater.rs` implements the Windows updater described in
 `docs/06-automation-cli.md` §12:
 
+- startup check: 10 seconds after the daemon starts (manual launch, `--settings` launch,
+  and login autostart; a manual launch also triggers a new check in a resident daemon).
+  No newer version or a failed check is ignored (logged only); Cancel does not persist
+  a skip and asks again on the next trigger;
 - feed: GitHub Releases (`/releases/latest` for stable, `/releases` for development;
-  with `LOOP_UPDATE_FEED_URL`; `LOOP_SKIP_UPDATE_CHECK=1` disables every check. The default feeds point at `https://api.github.com/repos/exrun/Loop4Win/releases`; forks can override the feed URL at runtime;
-- settings: `updatesEnabled`, `automaticallyUpdate`, `includeDevelopmentVersions`
-  (already part of `settings.json`);
-- verification: the `.zip` asset must carry a `sha256:` digest; releases without one
-  are skipped; the download is checked against it before anything is extracted;
-- installation: the archive is extracted to `%APPDATA%\Loop4Win\updates\<version>\`,
-  the running executables are renamed aside (`*.old`) and the new ones moved in — no
-  elevation; leftovers are removed on the next start. HTTP is WinHTTP via a thin FFI
-  wrapper (`WinHttpClient`), so no TLS/HTTP crate is required.
+  with `LOOP_UPDATE_FEED_URL`; `LOOP_SKIP_UPDATE_CHECK=1` disables every check. The default feeds point at `https://api.github.com/repos/exrun/Loop4Win/releases`; forks can override the feed URL at runtime);
+- settings: `updatesEnabled`, `automaticallyUpdate` (installs without prompting),
+  `includeDevelopmentVersions` (prerelease channel); `LOOP_LANGUAGE` overrides the
+  prompt language;
+- prompt and install: a localized native Yes/Cancel prompt recommends the latest
+  version. Yes downloads, verifies the `.zip` `sha256:` digest (releases without one
+  are skipped), extracts to `%APPDATA%\Loop4Win\updates\<version>\`, replaces the running
+  executables (`*.old` backups, no elevation) and restarts the daemon with `--wait-pid`;
+- crash safety: startup cleanup promotes leftover `.new` files or restores `.old`
+  backups if an update was interrupted, and removes stale leftovers. HTTP is WinHTTP
+  via a thin FFI wrapper (`WinHttpClient`), so no TLS/HTTP crate is required.
 
 ## Known Windows limits (UIPI)
 

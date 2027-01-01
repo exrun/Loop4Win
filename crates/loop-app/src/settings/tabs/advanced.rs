@@ -138,25 +138,23 @@ pub fn ui(ui: &mut egui::Ui, cx: &mut TabContext<'_>) {
         ui,
         &t("Updates"),
         Some(&t(
-            "Updates are not enabled in this build. The three switches are stored so the \
-             configuration survives a later milestone.",
+            "Checks GitHub Releases 10 seconds after startup. When a new version is \
+             available, Loop4Win asks before updating; enable automatic installation to \
+             skip the prompt.",
         )),
         |ui| {
             let mut card_changed = false;
-            ui.add_enabled_ui(false, |ui| {
-                card_changed |=
-                    row_toggle(ui, &mut settings.updates_enabled, &t("Check for updates"));
-                card_changed |= row_toggle(
-                    ui,
-                    &mut settings.automatically_update,
-                    &t("Automatically install updates"),
-                );
-                card_changed |= row_toggle(
-                    ui,
-                    &mut settings.include_development_versions,
-                    &t("Include development versions"),
-                );
-            });
+            card_changed |= row_toggle(ui, &mut settings.updates_enabled, &t("Check for updates"));
+            card_changed |= row_toggle(
+                ui,
+                &mut settings.automatically_update,
+                &t("Automatically install updates"),
+            );
+            card_changed |= row_toggle(
+                ui,
+                &mut settings.include_development_versions,
+                &t("Include development versions"),
+            );
             card_changed
         },
     );

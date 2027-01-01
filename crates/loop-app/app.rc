@@ -3,3 +3,8 @@
 // matching design/loop-visual-refresh. The path is resolved by rc.exe relative
 // to the crate root, which is the build script's working directory.
 1 ICON "../../assets/icon.ico"
+
+// Common Controls v6 activation context (RT_MANIFEST = 24). Resource id 1 is
+// reused: the id namespace is per resource type, so this does not collide with
+// the icon above. Required for TaskDialogIndirect (rfd's OkCancelCustom).
+1 24 "app.manifest"

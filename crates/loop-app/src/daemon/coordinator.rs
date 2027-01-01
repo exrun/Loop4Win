@@ -72,6 +72,8 @@ use crate::daemon::{
     DaemonMsg, TriggerSource, actions, animation, apply, gestures, input, ipc, overlay_bridge,
     raw_input, snap, stash,
 };
+use crate::update_flow::UpdateFlowEvent;
+use crate::updater::{self, CurrentVersion, InstallLayout, UpdatePolicy};
 
 /// `settings.json` poll interval of the config watcher (`docs/02` §2).
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -504,6 +506,14 @@ pub struct DaemonState {
     delayed: BinaryHeap<Reverse<Scheduled>>,
     seq: u64,
     watcher: Option<Watcher>,
+    /// Whether a delayed startup/manual update check is already queued.
+    update_check_scheduled: bool,
+    /// Whether the background startup update check is running
+    /// (`DaemonMsg::UpdateCheck` … `DaemonMsg::UpdateFlowFinished`).
+    update_check_running: bool,
+    /// Handle of the background update flow thread, joined when it finishes or
+    /// (if already finished) during shutdown.
+    update_thread: Option<JoinHandle<()>>,
     running: bool,
     screens: Vec<ScreenInfo>,
     key_lookup: Vec<(WindowAction, HashSet<KeyCode>)>,
@@ -583,6 +593,9 @@ impl DaemonState {
             delayed: BinaryHeap::new(),
             seq: 0,
             watcher: None,
+            update_check_running: false,
+            update_check_scheduled: false,
+            update_thread: None,
             running: false,
             screens: Vec::new(),
             key_lookup: Vec::new(),
@@ -2501,6 +2514,125 @@ impl DaemonState {
         }));
     }
 
+    /// Schedules the startup update check (`DaemonMsg::UpdateCheck`)
+    /// [`crate::update_flow::UPDATE_CHECK_DELAY`] from now.
+    ///
+    /// Pending/running checks are deduplicated: the daemon startup schedule and
+    /// a concurrent manual launch (IPC `internal/update-check`) result in one
+    /// check. After a check finished, the next manual launch can schedule a new
+    /// one, so Cancel is asked again on the next trigger.
+    pub fn schedule_update_check(&mut self) {
+        self.schedule_update_check_at(Instant::now() + crate::update_flow::UPDATE_CHECK_DELAY);
+    }
+
+    /// Schedules the update check at an explicit deadline (also used by
+    /// [`run_daemon`] so the 10 seconds count from process startup).
+    pub fn schedule_update_check_at(&mut self, at: Instant) {
+        if self.update_check_scheduled || self.update_check_running {
+            return;
+        }
+        self.update_check_scheduled = true;
+        self.schedule(at, DaemonMsg::UpdateCheck);
+    }
+
+    /// Starts the background startup update flow (`M6-3`): the check, the
+    /// prompt and the install all run on their own thread so the coordinator
+    /// never blocks or sleeps; the result comes back as
+    /// `DaemonMsg::UpdateFlowFinished`.
+    fn on_update_check(&mut self) {
+        self.update_check_scheduled = false;
+        if self.update_check_running {
+            tracing::debug!("update check already running; skipping");
+            return;
+        }
+        if !self.settings.updates_enabled || updater::skip_update_check() {
+            tracing::debug!("update check disabled; skipping");
+            return;
+        }
+        self.update_check_running = true;
+        let policy = UpdatePolicy::from(&self.settings);
+        let language = self.settings.language.clone();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("loop4win-update".into())
+            .spawn(move || {
+                let event = crate::update_flow::run_startup_update(
+                    policy,
+                    &language,
+                    CurrentVersion::current(),
+                    InstallLayout::default_layout(),
+                );
+                let _ = tx.send(DaemonMsg::UpdateFlowFinished(event));
+            });
+        match spawned {
+            Ok(handle) => self.update_thread = Some(handle),
+            Err(error) => {
+                tracing::warn!("cannot start the update check thread: {error}");
+                self.update_check_running = false;
+            }
+        }
+    }
+
+    /// Handles the result of the background startup update flow.
+    ///
+    /// Only `Installed` restarts the daemon, and only when the replacement
+    /// process could be spawned: if the spawn fails this daemon keeps running.
+    /// Every other result is logged and ignored (no dialog, no state change).
+    fn on_update_flow_finished(&mut self, event: UpdateFlowEvent) {
+        self.update_check_running = false;
+        if let Some(handle) = self.update_thread.take() {
+            let _ = handle.join();
+        }
+        let restart = update_flow_should_restart(&event);
+        match event {
+            UpdateFlowEvent::Disabled => {
+                tracing::debug!("update check disabled; nothing to do");
+            }
+            UpdateFlowEvent::UpToDate { latest } => {
+                tracing::info!(%latest, "update check: Loop4Win is up to date");
+            }
+            UpdateFlowEvent::NoAsset { version } => {
+                tracing::info!(%version, "update check: no installer asset for this platform");
+            }
+            UpdateFlowEvent::Declined { version } => {
+                tracing::info!(%version, "update check: the update was declined");
+            }
+            UpdateFlowEvent::Failed { message } => {
+                tracing::warn!("update flow failed: {message}");
+            }
+            UpdateFlowEvent::Installed {
+                version,
+                install_dir,
+            } => {
+                tracing::info!(
+                    %version,
+                    dir = %install_dir.display(),
+                    "update installed; restarting the daemon"
+                );
+                if restart {
+                    self.restart_after_update(&install_dir);
+                }
+            }
+        }
+    }
+
+    /// Spawns the freshly installed daemon and stops this one. When the
+    /// replacement cannot be started this daemon keeps running (the update is
+    /// picked up on the next manual restart).
+    fn restart_after_update(&mut self, install_dir: &Path) {
+        match spawn_restarted_daemon(install_dir) {
+            Ok(()) => {
+                tracing::info!("restarted daemon launched; stopping this daemon");
+                self.running = false;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "cannot restart the updated daemon: {error:#}; keeping this one running"
+                );
+            }
+        }
+    }
+
     /// Handles one message (public so tests can drive the state machine).
     pub fn handle_message(&mut self, message: DaemonMsg) {
         match message {
@@ -2543,6 +2675,9 @@ impl DaemonState {
             DaemonMsg::InputTimer => self.on_input_timer(),
             // M6-2: one frame of a running `animateWindowResizes` tween.
             DaemonMsg::AnimationTick => self.on_animation_tick(),
+            // M6-3: startup update check → background flow → result.
+            DaemonMsg::UpdateCheck => self.on_update_check(),
+            DaemonMsg::UpdateFlowFinished(event) => self.on_update_flow_finished(event),
             DaemonMsg::Watchdog => self.watchdog_tick(),
             DaemonMsg::RestartHooks => self.restart_hooks(),
             DaemonMsg::Quit => {
@@ -2557,13 +2692,23 @@ impl DaemonState {
     /// `internal/reload` is handled here (reload the settings, then answer with
     /// the runner's reload envelope) because it changes coordinator state.
     fn handle_ipc(&mut self, request: &str) -> String {
-        if runner::is_internal_reload(request) {
+        let trimmed = request.trim();
+        if runner::is_internal_reload(trimmed) {
             self.watcher_state.dirty = true;
             self.reload_settings();
             return runner::encode_response(&runner::reload_response());
         }
+        // A manual launch (plain / `--settings`) asks the resident daemon to
+        // run the same delayed check as a fresh startup. Cancel is not stored,
+        // so the next manual launch schedules the prompt again.
+        if trimmed == "internal/update-check"
+            || trimmed.eq_ignore_ascii_case("loop://internal/update-check")
+        {
+            self.schedule_update_check();
+            return runner::encode_response(&runner::reload_response());
+        }
         let mut host = CoordinatorHost { state: self };
-        runner::handle_request(request, &mut host)
+        runner::handle_request(trimmed, &mut host)
     }
 
     /// Handles a tray icon / context menu event (`docs/09` U-08/U-14).
@@ -2881,6 +3026,18 @@ impl DaemonState {
             let _ = watcher.stop.send(());
             if let Some(thread) = watcher.thread.take() {
                 let _ = thread.join();
+            }
+        }
+        if let Some(handle) = self.update_thread.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                // Never block daemon exit on a modal update prompt; if the
+                // process ends in the middle of a file swap, startup recovery
+                // (`cleanup_stale_backups`) promotes `.new` or restores `.old`.
+                tracing::warn!(
+                    "update thread still running at shutdown; startup recovery will repair the install"
+                );
             }
         }
     }
@@ -3221,6 +3378,45 @@ fn spawn_settings_ui() -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("cannot start {} --settings: {error}", exe.display()))
 }
 
+/// Whether an update flow result restarts the daemon: only an installed
+/// update does (`M6-3`); every other outcome keeps this daemon running.
+fn update_flow_should_restart(event: &UpdateFlowEvent) -> bool {
+    matches!(event, UpdateFlowEvent::Installed { .. })
+}
+
+/// Launches the freshly installed `Loop4Win.exe` from `install_dir` as the new
+/// daemon: `--daemon --start-hidden --wait-pid <this pid>`.
+///
+/// The replacement waits for this process to exit before acquiring the
+/// single-instance mutex (`main.rs`), so the restart never races itself. No
+/// console window is created (`docs/06` §7.8, same pattern as `launch_daemon`).
+fn spawn_restarted_daemon(install_dir: &Path) -> anyhow::Result<()> {
+    let exe = install_dir.join(updater::LOOP_APP_EXE);
+    let wait_pid = std::process::id().to_string();
+    let mut command = std::process::Command::new(&exe);
+    command
+        .args([
+            "--daemon",
+            "--start-hidden",
+            "--wait-pid",
+            wait_pid.as_str(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        /// Don't flash a console window for the background daemon (`docs/06` §7.8).
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("cannot start {} --daemon: {error}", exe.display()))
+}
+
 /// The selection described by an input outcome (`daemon::input`,
 /// `docs/05` §1.6): `keybind_index == None` is the bare trigger selection.
 fn selection_from_keybind(
@@ -3281,6 +3477,16 @@ fn accept_injected_for_tests() -> bool {
 }
 
 pub fn run_daemon(settings_path: PathBuf) -> anyhow::Result<()> {
+    let startup_started = Instant::now();
+    let layout = InstallLayout::default_layout();
+    let recovered = updater::cleanup_stale_backups(&layout.install_dir);
+    if recovered > 0 {
+        tracing::info!(
+            count = recovered,
+            dir = %layout.install_dir.display(),
+            "cleaned or recovered stale update files"
+        );
+    }
     let settings = loop_core::config::load_or_init(&settings_path);
     tracing::info!(
         "daemon coordinator started; settings={} keybinds={} gestures={} radial={}",
@@ -3328,6 +3534,10 @@ pub fn run_daemon(settings_path: PathBuf) -> anyhow::Result<()> {
         tracing::warn!("ipc server unavailable: {error:#}");
     }
     state.schedule(Instant::now() + WATCHDOG_INTERVAL, DaemonMsg::Watchdog);
+    // M6-3: the one-time startup update check, `UPDATE_CHECK_DELAY` after the
+    // daemon process began. Manual launches (including when the daemon is
+    // already resident) send `internal/update-check` and use the same scheduler.
+    state.schedule_update_check_at(startup_started + crate::update_flow::UPDATE_CHECK_DELAY);
 
     let result = state.run_event_loop(&rx);
     state.shutdown();
@@ -4059,6 +4269,125 @@ mod tests {
         h.state.dispatch_due();
         // Nothing is due yet, so both remain queued.
         assert_eq!(h.state.delayed.len(), 2);
+    }
+
+    #[test]
+    fn schedule_update_check_queues_the_check_ten_seconds_ahead() {
+        let mut h = Harness::new(
+            Settings::default(),
+            FakeProvider::without_window(vec![single_screen()]),
+        );
+        let before = Instant::now();
+        h.state.schedule_update_check();
+        let after = Instant::now();
+        assert_eq!(h.state.delayed.len(), 1);
+        let Reverse(next) = h.state.delayed.peek().expect("the update check is queued");
+        assert!(matches!(next.msg, DaemonMsg::UpdateCheck));
+        let delay = crate::update_flow::UPDATE_CHECK_DELAY;
+        assert_eq!(delay, Duration::from_secs(10));
+        assert!(next.at >= before + delay);
+        assert!(next.at <= after + delay);
+    }
+
+    #[test]
+    fn only_an_installed_update_restarts_the_daemon() {
+        assert!(update_flow_should_restart(&UpdateFlowEvent::Installed {
+            version: "1.2.3".to_owned(),
+            install_dir: PathBuf::from("C:/Loop4Win"),
+        }));
+        assert!(!update_flow_should_restart(&UpdateFlowEvent::Disabled));
+        assert!(!update_flow_should_restart(&UpdateFlowEvent::UpToDate {
+            latest: "1.2.3".to_owned(),
+        }));
+        assert!(!update_flow_should_restart(&UpdateFlowEvent::NoAsset {
+            version: "1.2.3".to_owned(),
+        }));
+        assert!(!update_flow_should_restart(&UpdateFlowEvent::Declined {
+            version: "1.2.3".to_owned(),
+        }));
+        assert!(!update_flow_should_restart(&UpdateFlowEvent::Failed {
+            message: "network down".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn update_flow_finished_without_an_install_keeps_the_daemon_running() {
+        for event in [
+            UpdateFlowEvent::Disabled,
+            UpdateFlowEvent::UpToDate {
+                latest: "9.9.9".to_owned(),
+            },
+            UpdateFlowEvent::NoAsset {
+                version: "9.9.9".to_owned(),
+            },
+            UpdateFlowEvent::Declined {
+                version: "9.9.9".to_owned(),
+            },
+            UpdateFlowEvent::Failed {
+                message: "network down".to_owned(),
+            },
+        ] {
+            let mut h = Harness::new(
+                Settings::default(),
+                FakeProvider::without_window(vec![single_screen()]),
+            );
+            h.state.running = true;
+            h.state.update_check_running = true;
+            h.state.handle_message(DaemonMsg::UpdateFlowFinished(event));
+            assert!(!h.state.update_check_running);
+            assert!(h.state.running);
+        }
+    }
+
+    #[test]
+    fn a_disabled_update_check_never_spawns_the_flow() {
+        let settings = Settings {
+            updates_enabled: false,
+            ..Settings::default()
+        };
+        let mut h = Harness::new(
+            settings,
+            FakeProvider::without_window(vec![single_screen()]),
+        );
+        h.state.handle_message(DaemonMsg::UpdateCheck);
+        assert!(!h.state.update_check_running);
+        // The delayed heap stays empty: nothing was scheduled as a side effect.
+        assert!(h.state.delayed.is_empty());
+    }
+
+    #[test]
+    fn schedule_update_check_deduplicates_pending_and_running_checks() {
+        let mut h = Harness::new(
+            Settings::default(),
+            FakeProvider::without_window(vec![single_screen()]),
+        );
+        h.state.schedule_update_check();
+        h.state.schedule_update_check();
+        assert_eq!(h.state.delayed.len(), 1);
+        assert!(h.state.update_check_scheduled);
+        // Drain the queued message, then verify a running check also blocks a
+        // new schedule until it reports back.
+        let _ = h.state.delayed.pop().expect("queued check");
+        h.state.update_check_scheduled = false;
+        h.state.update_check_running = true;
+        h.state.schedule_update_check();
+        assert!(h.state.delayed.is_empty());
+    }
+
+    #[test]
+    fn manual_update_check_ipc_schedules_the_delayed_check() {
+        let mut h = Harness::new(
+            Settings::default(),
+            FakeProvider::without_window(vec![single_screen()]),
+        );
+        let first = h.state.handle_ipc("internal/update-check");
+        let second = h.state.handle_ipc("loop://internal/update-check");
+        assert!(first.contains("\"success\":true"), "{first}");
+        assert!(second.contains("\"success\":true"), "{second}");
+        assert_eq!(h.state.delayed.len(), 1);
+        let Reverse(next) = h.state.delayed.peek().expect("queued check");
+        assert!(matches!(next.msg, DaemonMsg::UpdateCheck));
+        assert!(h.state.update_check_scheduled);
     }
 
     #[test]

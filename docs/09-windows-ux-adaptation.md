@@ -178,7 +178,7 @@
   3. `Behavior`（animationConfiguration、windowSnapping、restoreWindowFrameOnDrag、enablePadding + Padding 六项、useScreenWithCursor、resizeWindowUnderCursor、focusWindowOnResize、animateStashedWindows、stashedWindowVisiblePadding、shiftFocusWhenStashed、cycleModeRestartEnabled、launchAtLogin）
   4. `Keybinds`（trigger 录制、sideDependentTriggerKey、triggerDelay、doubleClickToTrigger、middleClickTriggersLoop、enableTriggerDelayOnMiddleClick、cycleBackwardsOnShiftPressed、keybinds 列表 + 录制器 + ActionPicker + custom/cycle/stash 编辑）
   5. `Gestures`（enableGestures、gestures 列表；P0/P1 标注「Touchpad gestures: coming in a later milestone」，开关与列表可保存但无运行时效果）
-  6. `Advanced`（animateWindowResizes、disableCursorInteraction、ignoreFullscreen、hideOnNoSelectionForKeybinds、hideOnNoSelectionForGestures、lockRadialMenuToCenter、hapticFeedback 空实现标注、enableRadialMenuCustomization、sizeIncrement、screenOrder、triggerKeyTimeout、gestureTitlebarHeight、snapThreshold、paddingMinimumScreenSize、updatesEnabled/automaticallyUpdate/includeDevelopmentVersions 标注未启用）
+  6. `Advanced`（animateWindowResizes、disableCursorInteraction、ignoreFullscreen、hideOnNoSelectionForKeybinds、hideOnNoSelectionForGestures、lockRadialMenuToCenter、hapticFeedback 空实现标注、enableRadialMenuCustomization、sizeIncrement、screenOrder、triggerKeyTimeout、gestureTitlebarHeight、snapThreshold、paddingMinimumScreenSize、updatesEnabled/automaticallyUpdate/includeDevelopmentVersions 已启用：启动（手动/自启）后延迟 10 秒检查 GitHub Releases，有新版本时弹出本地化 Yes/Cancel 提示；Yes 自动下载/校验/替换并重启，Cancel 跳过且下次触发再询问）
   7. `Excluded Apps`（excludedApps 列表 + 文件选择 `rfd` 选 exe）
   8. `About`（版本、GPL-3.0 来源声明、链接到 README/docs、Reset to defaults、Open Config Folder、config path 显示）
   - 无 `Icon`、`Accent Color` 页签（图标/壁纸取色不移植，见 09 §1）。

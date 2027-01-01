@@ -22,7 +22,7 @@ tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 tokio = { workspace = true }
 eframe = { workspace = true }
-rfd = { workspace = true }
+rfd = { workspace = true, features = ["common-controls-v6"] }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 flate2 = { workspace = true }

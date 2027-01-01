@@ -61,3 +61,57 @@ pub fn show_error_message(title: &str, message: &str) {
         );
     }
 }
+
+/// Waits for the process with the given Windows PID to exit, up to
+/// `timeout_ms`.
+///
+/// Returns `true` when the process has exited or no longer exists (Windows
+/// reports `ERROR_INVALID_PARAMETER` / `ERROR_NOT_FOUND` from `OpenProcess`
+/// for PIDs that are gone), and `false` on timeout or when the process cannot
+/// be opened for any other reason (for example `ERROR_ACCESS_DENIED` for a
+/// protected process).
+pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> bool {
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, WAIT_OBJECT_0,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: `OpenProcess` is a plain kernel32 call with no pointer arguments.
+    let handle = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) => handle,
+        Err(error) => {
+            // `Error::from_win32` encodes the raw Win32 code as
+            // `0x8007_0000 | code`; the condition (low 16 bits) is the code.
+            let code = (error.code().0 as u32) & 0xFFFF;
+            return code == ERROR_INVALID_PARAMETER.0 || code == ERROR_NOT_FOUND.0;
+        }
+    };
+
+    // SAFETY: `handle` is a valid process handle from `OpenProcess` with
+    // SYNCHRONIZE access; `WaitForSingleObject` and `CloseHandle` do not take
+    // ownership of it.
+    let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    // SAFETY: the handle is closed exactly once, after the wait.
+    let _ = unsafe { CloseHandle(handle) };
+    wait == WAIT_OBJECT_0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wait_for_process_exit;
+
+    #[test]
+    fn nonexistent_pid_counts_as_exited() {
+        // 0xFFFF_FFFE is not a valid PID; OpenProcess rejects it, which we
+        // treat as "the process no longer exists".
+        assert!(wait_for_process_exit(0xFFFF_FFFE, 0));
+    }
+
+    #[test]
+    fn live_process_times_out() {
+        // Our own process is alive, so a zero timeout must report a timeout.
+        assert!(!wait_for_process_exit(std::process::id(), 0));
+    }
+}

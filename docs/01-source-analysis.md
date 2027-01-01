@@ -410,7 +410,7 @@ Loop/
 ## 12. 其他模块（移植决策）
 
 - **权限引导**（`Permission Guide/`，`.swift` 11 个）：macOS Accessibility 引导 GUI → 删除。Windows 无需授权 UI。
-- **Updater**：`UpdateChecker/Downloader/Installer` + `LoopPrivilegedHelper`（30K 行级提权安装）→ P2 改为非提权自更新（下载 zip → 解压到 `%LOCALAPPDATA%\Loop4Win\updates` → 启动新 exe 覆盖旧 exe）；P0 仅保留 `updatesEnabled/automaticallyUpdate/includeDevelopmentVersions` 键并记为未使用。
+- **Updater**：`UpdateChecker/Downloader/Installer` + `LoopPrivilegedHelper`（30K 行级提权安装）→ 改为非提权自更新（GitHub Releases 检查 → `sha256:` 校验 → 解压至 `%APPDATA%\Loop4Win\updates\<version>\extract` → 重命名旧 exe 为 `*.old` 并移入新文件 → `--wait-pid` 重启）。0.2.0 起 `updatesEnabled/automaticallyUpdate/includeDevelopmentVersions` 均已启用：手动启动、`--settings` 启动或登录自启后延迟 10 秒检查；有新版时本地化 Yes/Cancel 提示，Yes 自动更新并重启，Cancel 跳过且下次触发再询问；崩溃中断由启动清理恢复 `.new`/`.old`。
 - **提权助手 / CLI 符号链接**：删除；Windows CLI 直接同目录 `loop.exe` 或 `%LOCALAPPDATA%\Loop4Win\bin` 加入 PATH（安装器负责）。
 - **Migration/DataPatcher**：旧版本配置迁移 → 不移植（v1 新装）。
 - **Accent Color / WallpaperProcessor / Icon**：壁纸取色、图标解锁系统 → P2。P0 强调色取 `DwmGetColorizationColor`（注册表 `HKCU\Software\Microsoft\Windows\DWM\AccentColor` 备用）。

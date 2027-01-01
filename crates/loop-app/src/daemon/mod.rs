@@ -104,6 +104,11 @@ pub enum DaemonMsg {
     /// One decoded touchpad frame (`M6-1`, `docs/05` §5.11); the coordinator
     /// feeds it to `gestures::GestureSession`.
     Gesture(crate::daemon::gestures::TouchFrame),
+    /// Startup update check (`M6-3`): scheduled once per daemon start,
+    /// `UPDATE_CHECK_DELAY` after the startup setup finished.
+    UpdateCheck,
+    /// Result of the background startup update flow (`crate::update_flow`).
+    UpdateFlowFinished(crate::update_flow::UpdateFlowEvent),
     /// Hook-thread watchdog tick (heartbeat unchanged for too long → restart hooks).
     Watchdog,
     /// Restart the hook thread (watchdog).

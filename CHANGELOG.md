@@ -5,6 +5,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 project uses [Semantic Versioning](https://semver.org/) (pre-1.0: minor bumps may
 change behaviour).
 
+## [0.2.0] - 2027-01-02
+
+### Added
+
+- **Interactive startup update flow**: the daemon checks GitHub Releases 10 seconds
+  after launch (manual launch, `--settings` launch, and login autostart; a manual
+  launch also asks a resident daemon to run the delayed check again). When a newer
+  version exists, a localized native prompt recommends the latest version and offers
+  **Yes** / **Cancel**: Yes downloads, verifies `sha256:`, stages and installs the
+  update, then restarts into the new daemon; Cancel skips without persisting anything
+  and asks again on the next trigger. No new version or a failed check is ignored
+  (logged only). `automaticallyUpdate` opts into installing without the prompt;
+  `includeDevelopmentVersions` keeps the prerelease channel. Prompt strings and
+  button labels are localized for all 14 UI languages, and `LOOP_LANGUAGE` is honored.
+- **Crash-safe update restart**: `--wait-pid` lets the replacement daemon wait for the
+  old process to exit before acquiring the single-instance mutex. Startup cleanup
+  promotes leftover `.new` files or restores `.old` backups when an update was
+  interrupted, instead of deleting the only copy.
+
+### Changed
+
+- Enabled the three update switches in Settings → Advanced and replaced the
+  "updates not enabled" note with the actual startup-check behavior description.
+- Embedded a Common Controls v6 manifest resource and enabled rfd's
+  `common-controls-v6` feature so the Yes/Cancel update dialog can use custom button
+  labels (`rfd::MessageButtons::OkCancelCustom`).
+- Same-version development builds are no longer re-offered when the running build has
+  no build metadata (prevents an update loop on the development channel); setting the
+  optional `LOOP_BUILD_NUMBER` compile-time environment variable supplies a build
+  number for development builds.
+- Stale `.old` / `.new` update leftovers are cleaned on every daemon startup with
+  recovery, and install failures are logged distinctly from check failures.
+
+[0.2.0]: https://github.com/exrun/Loop4Win/releases/tag/v0.2.0
+
 ## [0.1.0] - 2027-01-01
 
 First public Windows port of [MrKai77/Loop](https://github.com/MrKai77/Loop) (GPL-3.0).

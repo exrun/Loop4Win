@@ -324,11 +324,15 @@ impl CurrentVersion {
         }
     }
 
-    /// This build's version (`CARGO_PKG_VERSION`, build 0).
+    /// This build's version (`CARGO_PKG_VERSION`) and optional build number
+    /// (`LOOP_BUILD_NUMBER` at compile time, 0 for stable builds without one).
     pub fn current() -> Self {
+        let build = option_env!("LOOP_BUILD_NUMBER")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            build: 0,
+            build,
         }
     }
 }
@@ -525,13 +529,17 @@ pub fn compare_versions(left: &str, right: &str) -> Ordering {
 }
 
 /// Whether `candidate` is newer than `current` (`docs/06` §12.3): numeric
-/// version first, then the build number; a stable release (build 0) never
-/// upgrades a development build of the same version.
+/// version first, then the build number.
+///
+/// A build without a build number (0) never accepts a same-version rebuild:
+/// the Windows build has no bundle build metadata by default, so treating
+/// `build > 0` as newer against current build 0 would make a development
+/// channel re-offer and reinstall the same release on every start.
 pub fn is_newer(candidate: &str, candidate_build: u64, current: &str, current_build: u64) -> bool {
     match compare_versions(candidate, current) {
         Ordering::Greater => true,
         Ordering::Less => false,
-        Ordering::Equal => candidate_build > 0 && candidate_build > current_build,
+        Ordering::Equal => current_build > 0 && candidate_build > current_build,
     }
 }
 
@@ -1737,26 +1745,59 @@ fn replace_file(source: &Path, target: &Path) -> Result<Option<PathBuf>, UpdateE
     Ok(backup)
 }
 
-/// Removes `*.old` / `*.new` leftovers from earlier updates in `install_dir`.
+/// Cleans `*.old` / `*.new` leftovers from earlier updates in `install_dir`.
 ///
 /// A backup of the running executable cannot be deleted while the process is
-/// alive; this is retried on the next start. Returns how many files were
-/// removed.
+/// alive; this is retried on the next start. If an interrupted update left the
+/// target executable missing, a complete `.new` file is promoted first (or the
+/// `.old` backup restored), so a crash between the two renames never leaves the
+/// installation broken. Returns how many leftover entries were removed or
+/// restored.
 pub fn cleanup_stale_backups(install_dir: &Path) -> usize {
     let Ok(entries) = fs::read_dir(install_dir) else {
         return 0;
     };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let is_leftover =
-            name.ends_with(".old") || name.contains(".old-") || name.ends_with(".new");
-        if is_leftover && fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+    let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    let mut handled = 0;
+    // Promote complete `.new` files first; an interrupted apply leaves
+    // `<name>.new` next to `<name>.old` when the target was already renamed away.
+    for path in &entries {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(target_name) = name.strip_suffix(".new") else {
+            continue;
+        };
+        let target = install_dir.join(target_name);
+        if target.exists() {
+            if fs::remove_file(path).is_ok() {
+                handled += 1;
+            }
+        } else if fs::rename(path, &target).is_ok() {
+            handled += 1;
         }
     }
-    removed
+    // Remove backups whose target now exists; otherwise restore the backup.
+    for path in &entries {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let target_name = name
+            .strip_suffix(".old")
+            .or_else(|| name.split_once(".old-").map(|(prefix, _)| prefix));
+        let Some(target_name) = target_name else {
+            continue;
+        };
+        let target = install_dir.join(target_name);
+        if target.exists() {
+            if fs::remove_file(path).is_ok() {
+                handled += 1;
+            }
+        } else if fs::rename(path, &target).is_ok() {
+            handled += 1;
+        }
+    }
+    handled
 }
 
 #[cfg(test)]
@@ -2133,7 +2174,10 @@ mod tests {
         assert!(!is_newer("1.0.0", 0, "1.0.0", 5));
         assert!(is_newer("1.0.0", 6, "1.0.0", 5));
         assert!(!is_newer("1.0.0", 5, "1.0.0", 5));
-        assert!(is_newer("1.0.0", 1, "1.0.0", 0));
+        // Without compile-time build metadata (current build 0), a same-version
+        // development build must not be re-offered forever.
+        assert!(!is_newer("1.0.0", 1, "1.0.0", 0));
+        assert!(is_newer("1.0.0", 2, "1.0.0", 1));
         assert_eq!(compare_versions("1.2.3", "1.2.3"), Ordering::Equal);
         assert_eq!(compare_versions("1.2", "1.2.0"), Ordering::Equal);
         assert_eq!(compare_versions("1.3", "1.2.9"), Ordering::Greater);
@@ -2613,5 +2657,29 @@ mod tests {
         );
         let error = updater.run().expect_err("missing exe");
         assert!(matches!(error, UpdateError::MissingFile(name) if name == LOOP_APP_EXE));
+    }
+
+    #[test]
+    fn cleanup_recovers_an_interrupted_replacement() {
+        let temp = TempDir::new("recover");
+        let dir = temp.path().join("install");
+        fs::create_dir_all(&dir).expect("install dir");
+        // Interrupted between renaming the target to `.old` and moving `.new`
+        // into place: the new app is complete, the CLI only has its backup.
+        fs::write(dir.join("Loop4Win.exe.old"), b"old app").expect("old app");
+        fs::write(dir.join("Loop4Win.exe.new"), b"new app").expect("new app");
+        fs::write(dir.join("loop.exe.old"), b"old cli").expect("old cli");
+        assert_eq!(cleanup_stale_backups(&dir), 3);
+        assert_eq!(
+            fs::read(dir.join("Loop4Win.exe")).expect("promoted app"),
+            b"new app"
+        );
+        assert_eq!(
+            fs::read(dir.join("loop.exe")).expect("restored cli"),
+            b"old cli"
+        );
+        assert!(!dir.join("Loop4Win.exe.old").exists());
+        assert!(!dir.join("Loop4Win.exe.new").exists());
+        assert!(!dir.join("loop.exe.old").exists());
     }
 }

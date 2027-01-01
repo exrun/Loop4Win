@@ -1,17 +1,18 @@
 # Release checklist (docs/07 M6-5)
 
-Release: **Loop4Win 0.1.0** (`dist/Loop4Win-0.1.0.zip`).
+Release: **Loop4Win 0.2.0** (`dist/Loop4Win-0.2.0.zip`).
 Tick every item before publishing a release; items marked *(pending)* are completed
 by the batch gate owner.
 
 ## 1. Version and metadata
 
-- [x] Version `0.1.0` in `Cargo.toml` (`[workspace.package] version`), inherited by
-      `loop-core`, `loop-win`, `loop-app`, `loop-cli`; `loop.exe --version` prints
-      `loop 0.1.0`.
+- [x] Version `0.2.0` in `Cargo.toml` (`[workspace.package] version`), inherited by
+      `loop-core`, `loop-win`, `loop-app`, `loop-cli`, `loop-setup`; `loop.exe --version`
+      prints `loop 0.2.0`.
 - [x] `Cargo.lock` is present at the repository root and pinned to the workspace
       versions (no stray `[[package]]` for path crates).
-- [x] `CHANGELOG.md` has the `0.1.0` entry (features + known limitations).
+- [x] `CHANGELOG.md` has the `0.2.0` entry (interactive startup update flow, crash-safe
+      restart, manifest/locales, fixes) plus the `0.1.0` history.
 - [x] `LICENSE` (GPL-3.0-only) is present and referenced from `README.md` and
       `Cargo.toml`.
 - [x] `README.md` documents features, install/uninstall, updates, configuration,
@@ -24,16 +25,16 @@ by the batch gate owner.
 
 ## 2. Code quality gate
 
-- [x] `cargo test -p loop-app updater`: 17 updater tests pass — feed parsing
-      (stable + development channel, `🧪 <version> (<build>)`, `sha256:` requirement),
-      SHA-256 known vectors (including the 1,000,000 × `a` vector and streaming),
-      `verify_sha256` prefix/case handling, version comparison, ZIP stored/deflate
-      extraction and path-traversal rejection, and the simulated feed run:
-      check → download → verify → extract → replace with `*.old` backups and
-      `cleanup_stale_backups`.
+- [x] Updater & startup-flow tests: `loop-app` has 404 passing tests, including updater
+      feed parsing (stable + development channel, `🧪 <version> (<build>)`, `sha256:`
+      requirement), SHA-256 known vectors, ZIP extraction/path-traversal rejection,
+      version comparison (same-version builds no longer loop on the development channel),
+      interrupted-replacement recovery, the full check → prompt → download → verify →
+      extract → replace pipeline, and coordinator scheduling/restart tests
+      (10s delay, dedupe, Cancel/Yes, manual re-check IPC, wait-for-process helper).
 - [x] `cargo build --workspace` — clean.
-- [x] `cargo test --workspace` — 339 (`loop-app`) + 14 (`loop-cli`) + 233
-      (`loop-core`) + 73 passed / 1 ignored (`loop-win`), 0 failed.
+- [x] `cargo test --workspace` — 404 (`loop-app`) + 14 (`loop-cli`) + 244 (`loop-core`)
+      + 16 (`loop-setup`) + 108 passed / 1 ignored (`loop-win`), 0 failed.
 - [x] `cargo clippy --workspace --all-targets -- -D warnings` — clean.
 - [x] `cargo fmt --check` — clean.
 - [x] Updater settings keys `updatesEnabled`, `automaticallyUpdate`,
@@ -43,19 +44,19 @@ by the batch gate owner.
 ## 3. Packaging
 
 - [x] `pwsh -NoProfile -File scripts/package.ps1` produces
-      `dist/Loop4Win-0.1.0.zip` and prints the archive SHA-256 (usable as the
+      `dist/Loop4Win-0.2.0.zip` and prints the archive SHA-256 (usable as the
       GitHub asset `digest`).
 - [x] Archive contents: `Loop4Win.exe`, `loop.exe`, `assets/icon.ico`, `README.txt`,
       `LICENSE`, `install.ps1`, `uninstall.ps1`; entry names use forward slashes.
 - [x] `Expand-Archive` of the produced zip yields a runnable folder
       (`Loop4Win.exe --<unknown>` prints usage, `loop.exe --version` prints
-      `loop 0.1.0`).
+      `loop 0.2.0`).
 - [x] Release-profile artifacts: `cargo build --release -p loop-app -p loop-cli`
       followed by `pwsh -NoProfile -File scripts/package.ps1 -SkipBuild` produced
-      `dist/Loop4Win-0.1.0.zip` (4,959,300 bytes, SHA-256
-      `e4dbdb77caf2a55d649961918d0f303777dbc6e142db77dbaadfc90ce7b85311`) and
-      `dist/Loop4WinSetup-0.1.0.exe` (17,350,144 bytes, SHA-256
-      `ef6f347064913ddb70c943a7afbffd6284f31b447f33df71b95957b8ee20959b`).
+      `dist/Loop4Win-0.2.0.zip` (5,042,661 bytes, SHA-256
+      `1fa2a6730214b3c8cb811567bef613ed4c9a7a61ddcba4fb66492ca9c89ef5b5`) and
+      `dist/Loop4WinSetup-0.2.0.exe` (17,561,600 bytes, SHA-256
+      `b0066421f5d409b28b3320c2e54cf86e1f4aaf009978aebd876b9b96735f131d`).
       PE subsystem check: `Loop4Win.exe` = 2 (GUI), `Loop4WinSetup.exe` = 2 (GUI),
       `loop.exe` = 3 (console). The zip and the embedded installer payload both
       carry the same `Loop4Win.exe` / `loop.exe` / scripts; scratch install/uninstall
@@ -68,14 +69,15 @@ by the batch gate owner.
       user32, gdi32, shell32, ole32, advapi32, ntdll, dwmapi, opengl32, uxtheme,
       imm32, shlwapi, oleaut32, bcryptprimitives, api-ms-win-*), so Windows 10/11
       needs no Visual C++ Redistributable. The installer launches to its UI
-      (`Loop4Win 安装程序`) and `loop.exe --version` prints `loop 0.1.0` from the
+      (`Loop4Win 安装程序`) and `loop.exe --version` prints `loop 0.2.0` from the
       extracted zip.
 - [x] Executable icon resources: `crates/loop-setup/app.rc`, `crates/loop-app/app.rc`
       and `crates/loop-cli/app.rc` embed `assets/icon.ico` (Loop brand mark,
       16–256 px) via `embed-resource` in each crate's `build.rs`. `dumpbin
       /headers` shows a `.rsrc` section and `ExtractAssociatedIcon` returns the
       lilac `#B65CEB` mark for `Loop4WinSetup.exe`, `Loop4Win.exe` and `loop.exe`.
-      No manifest is added by the resource step (DPI/UAC behaviour unchanged).
+      `app.manifest` adds an RT_MANIFEST resource (Common Controls v6 dependency only;
+      UAC/DPI behaviour unchanged) for the custom-label Yes/Cancel TaskDialog.
 
 ## 4. Install / upgrade / uninstall (scratch user directory)
 
@@ -137,6 +139,18 @@ original values afterwards.
       renames the current executables (in `%LOCALAPPDATA%\Programs\Loop4Win`) to `*.old`
       (works for a running image) and moves the new ones in; `cleanup_stale_backups`
       removes leftovers on the next start.
+- [x] Interactive startup flow (0.2.0): daemon schedules the update check 10 seconds
+      after startup (manual launch, `--settings` launch, and login autostart); a manual
+      launch sends `internal/update-check` so a resident daemon checks again. The
+      localized prompt recommends the latest version; Yes downloads/verifies/stages/
+      applies and restarts via `--wait-pid`; Cancel skips without persisting a skip.
+      Disabled / up-to-date / no-asset / check errors show no dialog. All 14 languages
+      have non-empty prompt strings/placeholders; `LOOP_LANGUAGE` is honored.
+- [x] Update safety (0.2.0): Common Controls v6 manifest embedded in `Loop4Win.exe`
+      (394 bytes, standard `6595b64144ccf1df` token verified); startup cleanup
+      recovers an interrupted swap by promoting `.new` or restoring `.old`; update thread
+      handle joined when finished and daemon shutdown is non-blocking; replacement daemon
+      retries the single-instance mutex for 30s after waiting for the old PID.
 - [ ] End-to-end check against the real GitHub Releases API on a machine with network
       access *(pending: not exercised in the sandbox; the transport is a thin WinHTTP
       FFI wrapper compiled on Windows but covered only through the `HttpClient` trait
@@ -145,11 +159,11 @@ original values afterwards.
 ## 6. Publication
 
 - [x] Create/push repository `https://github.com/exrun/Loop4Win` (default branch `main`), with `Cargo.lock`, `CHANGELOG.md`, `README.md`, `docs/`, `assets/icon.ico`, `scripts/`, `crates/` committed and `target/`, `dist/`, `.pi/` ignored.
-- [x] Tag `v0.1.0` and publish a GitHub Release; upload both
-      `Loop4Win-0.1.0.zip` and `Loop4WinSetup-0.1.0.exe` and confirm the GitHub-computed
+- [x] Tag `v0.2.0` and publish a GitHub Release; upload both
+      `Loop4Win-0.2.0.zip` and `Loop4WinSetup-0.2.0.exe` and confirm the GitHub-computed
       `sha256:` asset digests:
-      zip `sha256:e4dbdb77caf2a55d649961918d0f303777dbc6e142db77dbaadfc90ce7b85311`,
-      exe `sha256:ef6f347064913ddb70c943a7afbffd6284f31b447f33df71b95957b8ee20959b`.
+      zip `sha256:1fa2a6730214b3c8cb811567bef613ed4c9a7a61ddcba4fb66492ca9c89ef5b5`,
+      exe `sha256:b0066421f5d409b28b3320c2e54cf86e1f4aaf009978aebd876b9b96735f131d`.
 - [x] Confirm the update feed default points at `exrun/Loop4Win`
       (`crates/loop-app/src/updater.rs`), or override `LOOP_UPDATE_FEED_URL` for forks.
 - [ ] After pushing, verify a fresh `git clone` on Windows passes
