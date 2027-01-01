@@ -45,6 +45,11 @@ pub const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Th
 /// `HKCU\Keyboard Layout\Preload` (current keyboard layout list).
 pub const KEYBOARD_PRELOAD_KEY: &str = r"Keyboard Layout\Preload";
 
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+/// (system WinINET proxy configuration).
+pub const INTERNET_SETTINGS_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
 /// Fallback accent color (Windows default blue `#0078D7`, ARGB).
 pub const DEFAULT_ACCENT_ARGB: u32 = 0xFF00_78D7;
 
@@ -395,6 +400,117 @@ pub fn restore_loop_url_scheme(previous_command: Option<&str>) -> anyhow::Result
         Some(command) => write_loop_url_scheme(command),
         None => unregister_loop_url_scheme(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// System proxy (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`)
+// ---------------------------------------------------------------------------
+
+/// Whether a WinINET `ProxyServer` value is a per-scheme entry list
+/// (`http=host:port;https=host:port`) rather than a single endpoint.
+///
+/// An entry counts when its key is a plain ASCII scheme token; this keeps a
+/// URL with a query string (`http://host:port/?a=b`) out of the entry-list
+/// branch.
+fn is_proxy_entry_list(value: &str) -> bool {
+    value.split(';').any(|entry| {
+        entry.split_once('=').is_some_and(|(key, _)| {
+            let key = key.trim();
+            !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// Normalizes a single proxy endpoint to `host:port`.
+///
+/// Strips a leading `http://` / `https://` scheme and any trailing path,
+/// rejects `socks*` schemes, userinfo (`@`), whitespace, an empty host and a
+/// missing/out-of-range port. IPv6 hosts keep their bracket form
+/// (`[::1]:7890`).
+fn normalize_proxy_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        return None;
+    }
+    let rest = if lower.starts_with("https://") {
+        &trimmed["https://".len()..]
+    } else if lower.starts_with("http://") {
+        &trimmed["http://".len()..]
+    } else {
+        trimmed
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port_text) = authority.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    let host_valid = match host.strip_prefix('[') {
+        Some(inner) => inner
+            .strip_suffix(']')
+            .is_some_and(|inner| !inner.is_empty() && !inner.contains(['[', ']'])),
+        None => !host.contains(['[', ']', ':']),
+    };
+    if !host_valid {
+        return None;
+    }
+    let port: u16 = port_text.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+/// Parses the WinINET `ProxyServer` value into a usable HTTP(S) proxy
+/// `host:port`.
+///
+/// Accepts a bare `host:port`, a URL form (`http://host:port/`) and the
+/// per-scheme entry list WinINET stores (`http=host:port;https=host:port`,
+/// `https` preferred, `socks*` entries ignored). Returns `None` when no
+/// HTTP(S) proxy can be derived.
+pub fn parse_proxy_server_setting(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_proxy_entry_list(trimmed) {
+        let mut https = None;
+        let mut http = None;
+        for entry in trimmed.split(';') {
+            let Some((key, val)) = entry.split_once('=') else {
+                continue;
+            };
+            let normalized = normalize_proxy_endpoint(val);
+            match key.trim().to_ascii_lowercase().as_str() {
+                "https" => https = https.or(normalized),
+                "http" => http = http.or(normalized),
+                _ => {}
+            }
+        }
+        return https.or(http);
+    }
+    normalize_proxy_endpoint(trimmed)
+}
+
+/// The system (WinINET) proxy as a normalized `host:port`, when `ProxyEnable`
+/// is non-zero and `ProxyServer` names a usable HTTP(S) proxy.
+///
+/// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+/// best effort: a missing value or a registry error yields `None`.
+pub fn system_proxy_server() -> Option<String> {
+    let key = open_key(INTERNET_SETTINGS_KEY, KEY_QUERY_VALUE).ok()?;
+    let enabled = query_dword(key.0, "ProxyEnable")?;
+    if enabled == 0 {
+        return None;
+    }
+    let server = query_string(key.0, "ProxyServer")?;
+    parse_proxy_server_setting(&server)
 }
 
 // ---------------------------------------------------------------------------
@@ -863,4 +979,45 @@ mod tests {
         "ar", "de", "en", "es", "fr", "it", "ja", "ko", "nl-BE", "pl", "pt-BR", "ru", "zh-Hans",
         "zh-Hant",
     ];
+
+    #[test]
+    fn proxy_server_setting_yields_a_normalized_host_port() {
+        assert_eq!(
+            parse_proxy_server_setting("127.0.0.1:7897").as_deref(),
+            Some("127.0.0.1:7897")
+        );
+        // WinINET per-scheme entry list: `https` wins, then `http`.
+        assert_eq!(
+            parse_proxy_server_setting("http=127.0.0.1:7890;https=127.0.0.1:7897").as_deref(),
+            Some("127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_proxy_server_setting("socks=127.0.0.1:1080;http=127.0.0.1:7890").as_deref(),
+            Some("127.0.0.1:7890")
+        );
+        assert_eq!(parse_proxy_server_setting("socks=127.0.0.1:1080"), None);
+        assert_eq!(parse_proxy_server_setting(""), None);
+        assert_eq!(parse_proxy_server_setting("   "), None);
+        // URL form: scheme, trailing slash and surrounding whitespace dropped.
+        assert_eq!(
+            parse_proxy_server_setting("  http://127.0.0.1:8080/  ").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        assert_eq!(
+            parse_proxy_server_setting("127.0.0.1:7897/").as_deref(),
+            Some("127.0.0.1:7897")
+        );
+        // Unusable values.
+        assert_eq!(parse_proxy_server_setting("socks5://127.0.0.1:1080"), None);
+        assert_eq!(parse_proxy_server_setting("127.0.0.1"), None);
+        assert_eq!(parse_proxy_server_setting("127.0.0.1:0"), None);
+    }
+
+    #[test]
+    fn live_system_proxy_query_never_panics() {
+        // Read-only query; returns whatever the machine has configured.
+        if let Some(proxy) = system_proxy_server() {
+            assert!(proxy.contains(':'), "{proxy}");
+        }
+    }
 }

@@ -42,8 +42,10 @@ Window management made elegant: hold a trigger key, move the mouse, arrange wind
   (manual or login launch), prompts **Yes** / **Cancel** in the UI language when a newer
   version exists, verifies `sha256:`, stages under `%APPDATA%\Loop4Win\updates`,
   replaces the running binaries without elevation and restarts into the new version.
-  Settings: `updatesEnabled`, `automaticallyUpdate` (install without asking),
-  `includeDevelopmentVersions`.
+  Both the feed check and the download probe direct, system-proxy, environment/local
+  proxy and GitHub-accelerator channels in parallel, then use the fastest working route
+  with verified fallback. Settings: `updatesEnabled`, `automaticallyUpdate` (install
+  without asking), `includeDevelopmentVersions`.
 
 ## Install (installer exe or release archive)
 
@@ -130,18 +132,32 @@ pwsh -NoProfile -File scripts/package.ps1          # dist/Loop4Win-<version>.zip
   and login autostart; a manual launch also triggers a new check in a resident daemon).
   No newer version or a failed check is ignored (logged only); Cancel does not persist
   a skip and asks again on the next trigger;
+- multi-route speed selection: the feed check and the asset download each probe all
+  channels in parallel and select the fastest working route:
+  - direct connection (no proxy) and WinHTTP automatic proxy (`system-auto`);
+  - the static Windows `Internet Settings` proxy (`ProxyEnable`/`ProxyServer`);
+  - environment proxies (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, lower/upper case) and
+    `LOOP_UPDATE_PROXIES`;
+  - common local HTTP/mixed proxy ports (`127.0.0.1:7890`, `7897`, `10809`, `1087`, `8118`);
+  - GitHub accelerator/mirror templates (`gh-proxy.com`, `ghfast.top`, `ghproxy.net`,
+    `ghproxy.cc`, `gh.llkk.cc`), overridable with `LOOP_UPDATE_ACCELERATORS`
+    (`{url}` placeholder or prefix; `none`/`off`/`0` disables);
+  feed probes validate the release JSON for the selected channel; download probes send
+  `Range: bytes=0-262143` and require a ZIP header;
 - feed: GitHub Releases (`/releases/latest` for stable, `/releases` for development;
   with `LOOP_UPDATE_FEED_URL`; `LOOP_SKIP_UPDATE_CHECK=1` disables every check. The default feeds point at `https://api.github.com/repos/exrun/Loop4Win/releases`; forks can override the feed URL at runtime);
 - settings: `updatesEnabled`, `automaticallyUpdate` (installs without prompting),
   `includeDevelopmentVersions` (prerelease channel); `LOOP_LANGUAGE` overrides the
   prompt language;
 - prompt and install: a localized native Yes/Cancel prompt recommends the latest
-  version. Yes downloads, verifies the `.zip` `sha256:` digest (releases without one
-  are skipped), extracts to `%APPDATA%\Loop4Win\updates\<version>\`, replaces the running
-  executables (`*.old` backups, no elevation) and restarts the daemon with `--wait-pid`;
+  version. Yes downloads through the fastest probed route, verifies the `.zip` size and
+  `sha256:` digest (releases without one are skipped), extracts to
+  `%APPDATA%\Loop4Win\updates\<version>\`, replaces the running executables (`*.old`
+  backups, no elevation) and restarts the daemon with `--wait-pid`; when the fastest
+  route fails or returns a bad checksum, the next ranked/remaining route is tried;
 - crash safety: startup cleanup promotes leftover `.new` files or restores `.old`
   backups if an update was interrupted, and removes stale leftovers. HTTP is WinHTTP
-  via a thin FFI wrapper (`WinHttpClient`), so no TLS/HTTP crate is required.
+  via a thin FFI wrapper, so no TLS/HTTP crate is required.
 
 ## Known Windows limits (UIPI)
 

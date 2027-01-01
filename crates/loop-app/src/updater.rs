@@ -1069,6 +1069,18 @@ pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<Vec<PathBuf>, UpdateErro
 // HTTP transport
 // ---------------------------------------------------------------------------
 
+/// How the HTTP transport routes requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProxyMode {
+    /// Direct connection, bypassing all proxies.
+    Direct,
+    /// WinHTTP automatic proxy (WinHTTP/PAC/WPAD/system-aware).
+    #[default]
+    SystemAuto,
+    /// Explicit HTTP/HTTPS proxy in WinHTTP form (`host:port`).
+    Explicit(String),
+}
+
 /// A minimal HTTP response (status + body).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResponse {
@@ -1141,17 +1153,116 @@ pub fn split_url(url: &str) -> Result<UrlParts, UpdateError> {
     })
 }
 
+/// Whether a proxy string is a per-scheme entry list
+/// (`http=host:port;https=host:port`) rather than a single endpoint.
+///
+/// An entry counts when its key is a plain ASCII scheme token, which keeps a
+/// URL carrying a query string (`https://host:port/?a=b`) out of the
+/// entry-list branch.
+fn is_proxy_entry_list(value: &str) -> bool {
+    value.split(';').any(|entry| {
+        entry.split_once('=').is_some_and(|(key, _)| {
+            let key = key.trim();
+            !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// Normalizes a single proxy endpoint to `host:port`.
+///
+/// Trims surrounding whitespace, strips a leading `http://` / `https://`
+/// scheme and any trailing path, rejects `socks*` schemes, userinfo (`@`),
+/// whitespace outside the trim, an empty host and a missing or out-of-range
+/// port (`1..=65535`). IPv6 hosts keep their bracket form (`[::1]:7890`).
+fn normalize_proxy_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks") {
+        return None;
+    }
+    let rest = if lower.starts_with("https://") {
+        &trimmed["https://".len()..]
+    } else if lower.starts_with("http://") {
+        &trimmed["http://".len()..]
+    } else {
+        trimmed
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port_text) = authority.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    let host_valid = match host.strip_prefix('[') {
+        Some(inner) => inner
+            .strip_suffix(']')
+            .is_some_and(|inner| !inner.is_empty() && !inner.contains(['[', ']'])),
+        None => !host.contains(['[', ']', ':']),
+    };
+    if !host_valid {
+        return None;
+    }
+    let port: u16 = port_text.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(format!("{host}:{port}"))
+}
+
+/// Normalizes a proxy specification to the WinHTTP `host:port` form.
+///
+/// Accepts a bare `host:port`, a URL form (`http://host:port/`,
+/// `https://host:port/path`) and the WinINET `ProxyServer` entry list
+/// (`http=host:port;https=host:port`, case-insensitive keys, `https`
+/// preferred, `socks*` entries ignored). Returns `None` when nothing usable
+/// remains.
+pub fn normalize_proxy(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_proxy_entry_list(trimmed) {
+        let mut https = None;
+        let mut http = None;
+        for entry in trimmed.split(';') {
+            let Some((key, val)) = entry.split_once('=') else {
+                continue;
+            };
+            let normalized = normalize_proxy_endpoint(val);
+            match key.trim().to_ascii_lowercase().as_str() {
+                "https" => https = https.or(normalized),
+                "http" => http = http.or(normalized),
+                _ => {}
+            }
+        }
+        return https.or(http);
+    }
+    normalize_proxy_endpoint(trimmed)
+}
+
 #[cfg(windows)]
 mod winhttp {
     //! WinHTTP FFI adapter (`docs/07` M6-3): the updater uses the system HTTP
     //! stack directly so no TLS/HTTP crate has to be added.
 
-    use super::{HttpClient, HttpResponse, MAX_HTTP_BODY_BYTES, UpdateError, split_url};
+    use super::{
+        HttpClient, HttpResponse, MAX_HTTP_BODY_BYTES, ProxyMode, UpdateError, normalize_proxy,
+        split_url,
+    };
     use std::ffi::c_void;
     use std::ptr;
 
     type Handle = *mut c_void;
 
+    /// `WINHTTP_ACCESS_TYPE_NO_PROXY`.
+    const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
+    /// `WINHTTP_ACCESS_TYPE_NAMED_PROXY`.
+    const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3;
     /// `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` (Windows 8.1+).
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
     /// `WINHTTP_FLAG_SECURE`.
@@ -1274,127 +1385,194 @@ mod winhttp {
         }
     }
 
-    impl HttpClient for WinHttpClient {
-        fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, UpdateError> {
-            let parts = split_url(url)?;
-            let agent = wide("Loop4Win-Updater/0.1");
-            // SAFETY: `agent` is a NUL-terminated UTF-16 string that outlives
-            // the call; the proxy pointers are null (system proxy).
-            let session = unsafe {
-                WinHttpOpen(
-                    agent.as_ptr(),
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                )
-            };
-            let session = HandleGuard::new(session, "WinHttpOpen")?;
-            let host = wide(&parts.host);
-            // SAFETY: `session` is an open session, `host` is NUL-terminated.
-            let connect = unsafe { WinHttpConnect(session.0, host.as_ptr(), parts.port, 0) };
-            let connect = HandleGuard::new(connect, "WinHttpConnect")?;
-            let verb = wide("GET");
-            let object = wide(&parts.path);
-            let flags = if parts.secure { WINHTTP_FLAG_SECURE } else { 0 };
-            // SAFETY: `connect` is an open connection; the verb and object
-            // strings are NUL-terminated and outlive the call.
-            let request = unsafe {
-                WinHttpOpenRequest(
-                    connect.0,
-                    verb.as_ptr(),
-                    object.as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    flags,
-                )
-            };
-            let request = HandleGuard::new(request, "WinHttpOpenRequest")?;
-            let header_text: String = headers
-                .iter()
-                .map(|(name, value)| format!("{name}: {value}\r\n"))
-                .collect();
-            let header_wide = wide(&header_text);
-            let mut status: u32 = 0;
-            let mut status_length: u32 = 4;
-            let mut body = Vec::new();
-            let mut buffer = vec![0u8; 64 * 1024];
-            // SAFETY: every pointer passed below refers to a live local or a
-            // NUL-terminated UTF-16 buffer that outlives the call, and every
-            // handle is owned by a guard that stays alive until the end.
-            unsafe {
-                let _ = WinHttpSetTimeouts(
-                    session.0,
-                    REQUEST_TIMEOUT_MS,
-                    REQUEST_TIMEOUT_MS,
-                    REQUEST_TIMEOUT_MS,
-                    RESOURCE_TIMEOUT_MS,
-                );
-                // GitHub asset downloads redirect to objects.githubusercontent.com.
-                let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-                let _ = WinHttpSetOption(
+    /// Sends a `GET` request over WinHTTP with an explicit proxy mode and
+    /// timeouts.
+    ///
+    /// `timeout_ms` applies to resolve/connect/send/receive and
+    /// `resource_timeout_ms` to the whole request; `0` selects the defaults
+    /// (30 s / 1 h). An `Explicit` proxy is normalized with
+    /// [`normalize_proxy`] first; an unusable value is an
+    /// [`UpdateError::Http`] error.
+    pub fn get_with_options(
+        url: &str,
+        headers: &[(&str, &str)],
+        proxy: &ProxyMode,
+        timeout_ms: u32,
+        resource_timeout_ms: u32,
+    ) -> Result<HttpResponse, UpdateError> {
+        let parts = split_url(url)?;
+        let agent = wide("Loop4Win-Updater/0.1");
+        let proxy_wide = match proxy {
+            ProxyMode::Explicit(value) => {
+                let normalized = normalize_proxy(value)
+                    .ok_or_else(|| UpdateError::Http(format!("invalid proxy `{value}`")))?;
+                Some(wide(&normalized))
+            }
+            ProxyMode::Direct | ProxyMode::SystemAuto => None,
+        };
+        let (access_type, proxy_ptr): (u32, *const u16) = match proxy {
+            ProxyMode::Direct => (WINHTTP_ACCESS_TYPE_NO_PROXY, ptr::null()),
+            ProxyMode::SystemAuto => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, ptr::null()),
+            ProxyMode::Explicit(_) => (
+                WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                // `proxy_wide` lives until the end of this function, past the
+                // `WinHttpOpen` call.
+                proxy_wide
+                    .as_deref()
+                    .map_or(ptr::null(), |buf| buf.as_ptr()),
+            ),
+        };
+        // SAFETY: `agent` and the optional `proxy_wide` buffer are
+        // NUL-terminated UTF-16 strings that outlive the call.
+        let session =
+            unsafe { WinHttpOpen(agent.as_ptr(), access_type, proxy_ptr, ptr::null(), 0) };
+        let session = HandleGuard::new(session, "WinHttpOpen")?;
+        let request_timeout = timeout_or_default(timeout_ms, REQUEST_TIMEOUT_MS);
+        let resource_timeout = timeout_or_default(resource_timeout_ms, RESOURCE_TIMEOUT_MS);
+        // SAFETY: `session` is an open WinHTTP session. Set the timeouts
+        // before WinHttpConnect/WinHttpOpenRequest so DNS/connect/send/receive
+        // all obey them (a post-request timeout call can leave the earlier
+        // connect/DNS phases using the 21 s default).
+        unsafe {
+            let _ = WinHttpSetTimeouts(
+                session.0,
+                request_timeout,
+                request_timeout,
+                request_timeout,
+                resource_timeout,
+            );
+        }
+        let host = wide(&parts.host);
+        // SAFETY: `session` is an open session, `host` is NUL-terminated.
+        let connect = unsafe { WinHttpConnect(session.0, host.as_ptr(), parts.port, 0) };
+        let connect = HandleGuard::new(connect, "WinHttpConnect")?;
+        let verb = wide("GET");
+        let object = wide(&parts.path);
+        let flags = if parts.secure { WINHTTP_FLAG_SECURE } else { 0 };
+        // SAFETY: `connect` is an open connection; the verb and object
+        // strings are NUL-terminated and outlive the call.
+        let request = unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                verb.as_ptr(),
+                object.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                flags,
+            )
+        };
+        let request = HandleGuard::new(request, "WinHttpOpenRequest")?;
+        let header_text: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        let header_wide = wide(&header_text);
+        let mut status: u32 = 0;
+        let mut status_length: u32 = 4;
+        let mut body = Vec::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        // SAFETY: every pointer passed below refers to a live local or a
+        // NUL-terminated UTF-16 buffer that outlives the call, and every
+        // handle is owned by a guard that stays alive until the end.
+        unsafe {
+            // GitHub asset downloads redirect to objects.githubusercontent.com.
+            let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            let _ = WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                ptr::from_ref(&policy).cast_mut().cast(),
+                u32::try_from(size_of::<u32>()).unwrap_or(4),
+            );
+            if WinHttpSendRequest(
+                request.0,
+                header_wide.as_ptr(),
+                u32::MAX,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+            ) == 0
+            {
+                return Err(last_error("WinHttpSendRequest"));
+            }
+            if WinHttpReceiveResponse(request.0, ptr::null_mut()) == 0 {
+                return Err(last_error("WinHttpReceiveResponse"));
+            }
+            if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                ptr::null(),
+                ptr::from_mut(&mut status).cast(),
+                &mut status_length,
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(last_error("WinHttpQueryHeaders"));
+            }
+            loop {
+                let mut read: u32 = 0;
+                if WinHttpReadData(
                     request.0,
-                    WINHTTP_OPTION_REDIRECT_POLICY,
-                    ptr::from_ref(&policy).cast_mut().cast(),
-                    u32::try_from(size_of::<u32>()).unwrap_or(4),
-                );
-                if WinHttpSendRequest(
-                    request.0,
-                    header_wide.as_ptr(),
-                    u32::MAX,
-                    ptr::null_mut(),
-                    0,
-                    0,
-                    0,
+                    buffer.as_mut_ptr().cast(),
+                    u32::try_from(buffer.len()).unwrap_or(u32::MAX),
+                    &mut read,
                 ) == 0
                 {
-                    return Err(last_error("WinHttpSendRequest"));
+                    return Err(last_error("WinHttpReadData"));
                 }
-                if WinHttpReceiveResponse(request.0, ptr::null_mut()) == 0 {
-                    return Err(last_error("WinHttpReceiveResponse"));
+                if read == 0 {
+                    break;
                 }
-                if WinHttpQueryHeaders(
-                    request.0,
-                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                    ptr::null(),
-                    ptr::from_mut(&mut status).cast(),
-                    &mut status_length,
-                    ptr::null_mut(),
-                ) == 0
-                {
-                    return Err(last_error("WinHttpQueryHeaders"));
-                }
-                loop {
-                    let mut read: u32 = 0;
-                    if WinHttpReadData(
-                        request.0,
-                        buffer.as_mut_ptr().cast(),
-                        u32::try_from(buffer.len()).unwrap_or(u32::MAX),
-                        &mut read,
-                    ) == 0
-                    {
-                        return Err(last_error("WinHttpReadData"));
-                    }
-                    if read == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&buffer[..read as usize]);
-                    if body.len() > MAX_HTTP_BODY_BYTES {
-                        return Err(UpdateError::Http("the response is too large".to_string()));
-                    }
+                body.extend_from_slice(&buffer[..read as usize]);
+                if body.len() > MAX_HTTP_BODY_BYTES {
+                    return Err(UpdateError::Http("the response is too large".to_string()));
                 }
             }
-            Ok(HttpResponse {
-                status: u16::try_from(status).unwrap_or(u16::MAX),
-                body,
-            })
+        }
+        Ok(HttpResponse {
+            status: u16::try_from(status).unwrap_or(u16::MAX),
+            body,
+        })
+    }
+
+    /// `value` clamped to a positive `i32`; `0` selects `default`.
+    fn timeout_or_default(value: u32, default: i32) -> i32 {
+        if value == 0 {
+            default
+        } else {
+            i32::try_from(value).unwrap_or(i32::MAX).max(1)
+        }
+    }
+
+    impl HttpClient for WinHttpClient {
+        fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, UpdateError> {
+            get_with_options(url, headers, &ProxyMode::SystemAuto, 30_000, 3_600_000)
         }
     }
 }
 
 #[cfg(windows)]
 pub use winhttp::WinHttpClient;
+/// Routed `GET` request: [`ProxyMode`] selects direct, WinHTTP automatic or
+/// explicit proxy; `timeout_ms` / `resource_timeout_ms` of `0` select the
+/// defaults (30 s / 1 h).
+#[cfg(windows)]
+pub use winhttp::get_with_options as http_get_routed;
+
+/// Routed `GET` request (non-Windows stub: there is no WinHTTP transport).
+#[cfg(not(windows))]
+pub fn http_get_routed(
+    _url: &str,
+    _headers: &[(&str, &str)],
+    _proxy: &ProxyMode,
+    _timeout_ms: u32,
+    _resource_timeout_ms: u32,
+) -> Result<HttpResponse, UpdateError> {
+    Err(UpdateError::Http(
+        "the WinHTTP transport is only available on Windows".to_string(),
+    ))
+}
 
 // ---------------------------------------------------------------------------
 // Install layout and pipeline (docs/06 §12.6, docs/01 P2 non-elevated update)
@@ -1584,18 +1762,7 @@ impl<C: HttpClient> Updater<C> {
     /// Checks the download size and the `sha256:` digest (`docs/06` §12.6
     /// step 1).
     pub fn verify(&self, archive: &[u8], manifest: &UpdateManifest) -> Result<(), UpdateError> {
-        if archive.len() < MIN_DOWNLOAD_BYTES {
-            return Err(UpdateError::IncompleteDownload {
-                size: archive.len(),
-            });
-        }
-        if manifest.size > 0 && archive.len() as u64 != manifest.size {
-            return Err(UpdateError::SizeMismatch {
-                expected: manifest.size,
-                actual: archive.len() as u64,
-            });
-        }
-        verify_sha256(archive, &manifest.checksums.zip)
+        verify_download(archive, manifest)
     }
 
     /// Extracts `archive` into `<updates_root>\<version>\extract` and locates
@@ -1671,6 +1838,26 @@ impl<C: HttpClient> Updater<C> {
             }
         }
     }
+}
+
+/// Checks the download size and the `sha256:` digest (`docs/06` §12.6 step 1).
+///
+/// Rejects archives smaller than [`MIN_DOWNLOAD_BYTES`], an archive whose
+/// length differs from `manifest.size` (when the feed announced one) and a
+/// digest mismatch against `manifest.checksums.zip`.
+pub fn verify_download(archive: &[u8], manifest: &UpdateManifest) -> Result<(), UpdateError> {
+    if archive.len() < MIN_DOWNLOAD_BYTES {
+        return Err(UpdateError::IncompleteDownload {
+            size: archive.len(),
+        });
+    }
+    if manifest.size > 0 && archive.len() as u64 != manifest.size {
+        return Err(UpdateError::SizeMismatch {
+            expected: manifest.size,
+            actual: archive.len() as u64,
+        });
+    }
+    verify_sha256(archive, &manifest.checksums.zip)
 }
 
 fn ensure_success(response: &HttpResponse, url: &str) -> Result<(), UpdateError> {
@@ -2681,5 +2868,137 @@ mod tests {
         assert!(!dir.join("Loop4Win.exe.old").exists());
         assert!(!dir.join("Loop4Win.exe.new").exists());
         assert!(!dir.join("loop.exe.old").exists());
+    }
+
+    // -- Proxy routing / verification ---------------------------------------
+
+    #[test]
+    fn proxy_normalization_accepts_raw_scheme_and_ipv6_forms() {
+        assert_eq!(ProxyMode::default(), ProxyMode::SystemAuto);
+        assert_eq!(
+            normalize_proxy("127.0.0.1:7897").as_deref(),
+            Some("127.0.0.1:7897")
+        );
+        // Surrounding whitespace and a trailing slash are trimmed.
+        assert_eq!(
+            normalize_proxy("  127.0.0.1:7897/  ").as_deref(),
+            Some("127.0.0.1:7897")
+        );
+        // Scheme-prefixed URLs lose their scheme and path; a query string
+        // containing `=` must not switch to the entry-list parser.
+        assert_eq!(
+            normalize_proxy("http://127.0.0.1:8080/").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        assert_eq!(
+            normalize_proxy("https://proxy.local:8443/path?x=1").as_deref(),
+            Some("proxy.local:8443")
+        );
+        // IPv6 hosts keep their bracket form.
+        assert_eq!(normalize_proxy("[::1]:7890").as_deref(), Some("[::1]:7890"));
+        assert_eq!(
+            normalize_proxy("http://[::1]:7890/").as_deref(),
+            Some("[::1]:7890")
+        );
+    }
+
+    #[test]
+    fn proxy_normalization_prefers_https_entries_and_ignores_socks() {
+        assert_eq!(
+            normalize_proxy("http=127.0.0.1:7890;https=127.0.0.1:7897").as_deref(),
+            Some("127.0.0.1:7897")
+        );
+        assert_eq!(
+            normalize_proxy("https=127.0.0.1:7897;http=127.0.0.1:7890").as_deref(),
+            Some("127.0.0.1:7897")
+        );
+        assert_eq!(
+            normalize_proxy("socks=127.0.0.1:1080;http=127.0.0.1:7890").as_deref(),
+            Some("127.0.0.1:7890")
+        );
+        assert_eq!(
+            normalize_proxy("http=127.0.0.1:7890;socks=127.0.0.1:1080").as_deref(),
+            Some("127.0.0.1:7890")
+        );
+        // Keys are case-insensitive.
+        assert_eq!(
+            normalize_proxy("HTTP=127.0.0.1:7890").as_deref(),
+            Some("127.0.0.1:7890")
+        );
+        // Socks-only lists and empty entries yield nothing usable.
+        assert_eq!(normalize_proxy("socks=127.0.0.1:1080"), None);
+        assert_eq!(normalize_proxy("http="), None);
+    }
+
+    #[test]
+    fn proxy_normalization_rejects_unusable_values() {
+        assert_eq!(normalize_proxy(""), None);
+        assert_eq!(normalize_proxy("   "), None);
+        assert_eq!(normalize_proxy("http://"), None);
+        assert_eq!(normalize_proxy("socks5://127.0.0.1:1080"), None);
+        assert_eq!(normalize_proxy("socks://127.0.0.1:1080"), None);
+        assert_eq!(normalize_proxy("127.0.0.1"), None);
+        assert_eq!(normalize_proxy("http://127.0.0.1"), None);
+        assert_eq!(normalize_proxy("127.0.0.1:0"), None);
+        assert_eq!(normalize_proxy("127.0.0.1:99999"), None);
+        assert_eq!(normalize_proxy("user:pass@127.0.0.1:8080"), None);
+        assert_eq!(normalize_proxy("127.0.0.1 :8080"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn routed_transport_rejects_an_unusable_proxy() {
+        // Fails during normalization, before any WinHTTP session is opened.
+        let error = http_get_routed(
+            "https://example.invalid/",
+            &[],
+            &ProxyMode::Explicit("socks5://127.0.0.1:1080".to_string()),
+            5_000,
+            10_000,
+        )
+        .expect_err("unusable proxy");
+        assert!(matches!(error, UpdateError::Http(_)));
+    }
+
+    fn manifest_fixture(size: u64, digest: String) -> UpdateManifest {
+        UpdateManifest {
+            version: "1.0.0".to_string(),
+            build_number: 0,
+            download_url: "https://example.invalid/a.zip".to_string(),
+            release_notes: ReleaseNotes::default(),
+            checksums: Checksums { zip: digest },
+            channel: UpdateChannel::Stable,
+            published_at: None,
+            size,
+        }
+    }
+
+    #[test]
+    fn verify_download_checks_size_and_digest() {
+        let archive = vec![b'V'; 2048];
+        let digest = format!("sha256:{}", sha256_hex(&archive));
+
+        let manifest = manifest_fixture(archive.len() as u64, digest.clone());
+        assert!(verify_download(&archive, &manifest).is_ok());
+
+        // Implausibly small download.
+        let small = vec![b'V'; 10];
+        let error = verify_download(&small, &manifest).expect_err("incomplete");
+        assert!(matches!(
+            error,
+            UpdateError::IncompleteDownload { size: 10 }
+        ));
+
+        // Announced size differs from the received bytes.
+        let wrong_size = manifest_fixture(4096, digest.clone());
+        let error = verify_download(&archive, &wrong_size).expect_err("size mismatch");
+        assert!(
+            matches!(error, UpdateError::SizeMismatch { expected: 4096, actual } if actual == 2048)
+        );
+
+        // Size 0 disables the size check; the digest still has to match.
+        let wrong_digest = manifest_fixture(0, format!("sha256:{}", sha256_hex(b"other")));
+        let error = verify_download(&archive, &wrong_digest).expect_err("checksum mismatch");
+        assert!(matches!(error, UpdateError::ChecksumMismatch { .. }));
     }
 }

@@ -25,15 +25,15 @@ pwsh -NoProfile -File scripts/package.ps1 -SkipBuild
 
 `scripts/package.ps1` writes and prints the SHA-256 of:
 
-- `dist/Loop4Win-0.2.0.zip` — portable archive with `install.ps1` / `uninstall.ps1`.
-- `dist/Loop4WinSetup-0.2.0.exe` — single-file GUI installer with the same payload embedded.
+- `dist/Loop4Win-0.3.0.zip` — portable archive with `install.ps1` / `uninstall.ps1`.
+- `dist/Loop4WinSetup-0.3.0.exe` — single-file GUI installer with the same payload embedded.
 
 Current artifacts:
 
 | Artifact | Size | SHA-256 |
 |---|---|---|
-| `Loop4Win-0.2.0.zip` | 5,042,661 bytes | `1fa2a6730214b3c8cb811567bef613ed4c9a7a61ddcba4fb66492ca9c89ef5b5` |
-| `Loop4WinSetup-0.2.0.exe` | 17,561,600 bytes | `b0066421f5d409b28b3320c2e54cf86e1f4aaf009978aebd876b9b96735f131d` |
+| `Loop4Win-0.3.0.zip` | 5,095,637 bytes | `6bdc5ae879516dfd6aed7a04b72eb06fb329a4971ab3e7c2d7fc2a41f3b13744` |
+| `Loop4WinSetup-0.3.0.exe` | 17,684,992 bytes | `bf5b0be0730a134a2d7bba4a68ee666c3a2e23ae203e4ec8e98c01b05247ef62` |
 
 All three executables (`Loop4Win.exe`, `loop.exe`, `Loop4WinSetup.exe`) are built with
 the MSVC C runtime linked statically (`.cargo/config.toml` sets
@@ -55,7 +55,7 @@ cd <repo-root>
 git init -b main
 git add .
 git status --short                # verify no target/, dist/, .pi/, binaries or logs
-git commit -m "Loop4Win 0.2.0"
+git commit -m "Loop4Win 0.3.0"
 gh repo create exrun/Loop4Win --public --source=. --remote=origin --push
 ```
 
@@ -68,7 +68,7 @@ gh repo create exrun/Loop4Win --public --source=. --remote=origin --push
 cd <repo-root>
 git init -b main
 git add .
-git commit -m "Loop4Win 0.2.0"
+git commit -m "Loop4Win 0.3.0"
 git remote add origin https://github.com/exrun/Loop4Win.git
 git push -u origin main
 ```
@@ -95,13 +95,13 @@ placeholder payload on a fresh clone; `scripts/package.ps1` embeds the real payl
 ## 4. Tag and publish a GitHub Release
 
 ```powershell
-git tag -a v0.2.0 -m "Loop4Win 0.2.0"
-git push origin v0.2.0
+git tag -a v0.3.0 -m "Loop4Win 0.3.0"
+git push origin v0.3.0
 
-gh release create v0.2.0 `
-  dist/Loop4Win-0.2.0.zip `
-  dist/Loop4WinSetup-0.2.0.exe `
-  --title "Loop4Win 0.2.0" `
+gh release create v0.3.0 `
+  dist/Loop4Win-0.3.0.zip `
+  dist/Loop4WinSetup-0.3.0.exe `
+  --title "Loop4Win 0.3.0" `
   --notes-file CHANGELOG.md
 ```
 
@@ -109,7 +109,7 @@ Verify the release assets and their digests (the in-app updater requires a
 `sha256:` digest on the `.zip` asset):
 
 ```powershell
-gh api repos/exrun/Loop4Win/releases/tags/v0.2.0 --jq '.assets[] | {name, size, digest}'
+gh api repos/exrun/Loop4Win/releases/tags/v0.3.0 --jq '.assets[] | {name, size, digest}'
 ```
 
 Both artifacts should report `sha256:` values matching the table above. If you

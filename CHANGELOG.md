@@ -5,6 +5,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 project uses [Semantic Versioning](https://semver.org/) (pre-1.0: minor bumps may
 change behaviour).
 
+## [0.3.0] - 2027-01-02
+
+### Added
+
+- **Multi-channel update routing**: both the GitHub release-feed check and the asset
+  download now probe all available channels in parallel — direct connection, WinHTTP
+  automatic proxy, the static Windows `Internet Settings` system proxy, environment
+  proxies (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`), common local proxy ports
+  (`7890`, `7897`, `10809`, `1087`, `8118`) and GitHub accelerator mirrors
+  (`gh-proxy.com`, `ghfast.top`, `ghproxy.net`, `ghproxy.cc`, `gh.llkk.cc`) — and select
+  the fastest working channel by measured throughput. Feed probing validates the JSON
+  for the selected channel; download probing uses a 256 KiB ranged request and requires
+  a ZIP header.
+- **Verified download fallback**: the full archive is downloaded through the fastest
+  probed route, checked against the manifest size and `sha256:` digest, and retried on
+  the next ranked/remaining route on HTTP error, timeout, size mismatch or checksum
+  mismatch. A tampered mirror response is rejected before anything is extracted.
+- **Route overrides**: `LOOP_UPDATE_PROXIES` adds explicit proxy candidates;
+  `LOOP_UPDATE_ACCELERATORS` overrides the accelerator templates (`{url}` placeholder or
+  prefix; `none`/`off`/`0` disables). `http_get_routed` supports direct, automatic and
+  explicit proxy modes with per-request timeouts, and
+  `loop_win::registry::system_proxy_server()` reads the Windows static system proxy.
+
+### Changed
+
+- WinHTTP timeouts are set on the session before connect/request creation, so dead
+  mirrors and closed local proxy ports fail within the probe budget (3s/5s feed,
+  4s/6s range probe) instead of waiting for the 21s WinHTTP default.
+- Live route diagnostics (`#[ignore]` tests) verified on 2027-01-02: feed selected
+  `accelerator:gh-proxy.com` (94ms) over direct (434ms); download selected an
+  accelerator/direct route and the full 5,042,661-byte v0.2.0 ZIP matched its SHA-256.
+
+[0.3.0]: https://github.com/exrun/Loop4Win/releases/tag/v0.3.0
+
 ## [0.2.0] - 2027-01-02
 
 ### Added

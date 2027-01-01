@@ -14,6 +14,9 @@ mod paths;
 pub mod settings;
 /// Interactive startup update flow (check → prompt → install → restart).
 pub mod update_flow;
+/// Routed multi-channel update transport (fastest of direct / system /
+/// proxy / accelerator, with download fallback).
+pub mod update_network;
 /// GitHub Releases updater (`M6-3`, `docs/06` §12).
 pub mod updater;
 

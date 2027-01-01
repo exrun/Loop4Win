@@ -26,9 +26,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::i18n::{Lang, resolve_with, t_in, tf_in};
+use crate::update_network::RoutedUpdateSource;
 use crate::updater::{
-    CurrentVersion, HttpClient, InstallLayout, UpdateCheck, UpdateError, UpdateManifest,
-    UpdatePolicy, Updater, WinHttpClient,
+    CurrentVersion, HttpClient, HttpResponse, InstallLayout, UpdateCheck, UpdateError,
+    UpdateManifest, UpdatePolicy, Updater,
 };
 
 // ---------------------------------------------------------------------------
@@ -165,26 +166,100 @@ pub fn prompt_for_update(current: &str, manifest: &UpdateManifest, language: &st
 // Flow
 // ---------------------------------------------------------------------------
 
-/// Downloads, verifies, stages and applies `manifest`.
-fn install_available<C: HttpClient>(
-    updater: &Updater<C>,
+/// The source of the update check and of the update archive the startup flow
+/// drives.
+///
+/// Production uses [`RoutedUpdateSource`] (the fastest of the direct, system,
+/// proxy and accelerator channels, with download fallback);
+/// [`run_startup_update_with`] wraps the single-channel [`Updater`] the tests
+/// inject so its behaviour stays unchanged.
+trait UpdateSource {
+    /// Evaluates the feed for `policy` against `current`.
+    fn check(
+        &self,
+        policy: &UpdatePolicy,
+        current: &CurrentVersion,
+    ) -> Result<UpdateCheck, UpdateError>;
+
+    /// Downloads the `.zip` archive described by `manifest`.
+    fn download(&self, manifest: &UpdateManifest) -> Result<Vec<u8>, UpdateError>;
+}
+
+/// Adapts the single-channel [`Updater`] to the [`UpdateSource`] seam.
+struct UpdaterSource<C: HttpClient> {
+    updater: Updater<C>,
+}
+
+impl<C: HttpClient> UpdateSource for UpdaterSource<C> {
+    fn check(
+        &self,
+        _policy: &UpdatePolicy,
+        _current: &CurrentVersion,
+    ) -> Result<UpdateCheck, UpdateError> {
+        self.updater.check()
+    }
+
+    fn download(&self, manifest: &UpdateManifest) -> Result<Vec<u8>, UpdateError> {
+        self.updater.download(manifest)
+    }
+}
+
+impl UpdateSource for RoutedUpdateSource {
+    fn check(
+        &self,
+        policy: &UpdatePolicy,
+        current: &CurrentVersion,
+    ) -> Result<UpdateCheck, UpdateError> {
+        RoutedUpdateSource::check(self, policy, current)
+    }
+
+    fn download(&self, manifest: &UpdateManifest) -> Result<Vec<u8>, UpdateError> {
+        RoutedUpdateSource::download(self, manifest)
+    }
+}
+
+/// The transport of the verify/stage/apply pipeline.
+///
+/// The archive has already been fetched through the [`UpdateSource`], so the
+/// pipeline never makes a request of its own.
+struct NoopClient;
+
+impl HttpClient for NoopClient {
+    fn get(&self, url: &str, _headers: &[(&str, &str)]) -> Result<HttpResponse, UpdateError> {
+        Err(UpdateError::Http(format!(
+            "no network transport for the install pipeline ({url})"
+        )))
+    }
+}
+
+/// Downloads `manifest` from `source`, then verifies, stages and applies the
+/// archive through the local-only [`Updater`] pipeline.
+fn install_available<S: UpdateSource>(
+    source: &S,
     manifest: &UpdateManifest,
+    policy: UpdatePolicy,
+    current: &CurrentVersion,
+    layout: &InstallLayout,
 ) -> Result<(), UpdateError> {
-    let archive = updater.download(manifest)?;
-    updater.verify(&archive, manifest)?;
-    let staged = updater.stage(&archive, manifest)?;
-    updater.apply(&staged)?;
+    let archive = source.download(manifest)?;
+    // Only verify/stage/apply are used here; `NoopClient` never answers.
+    let pipeline = Updater::new(NoopClient, policy, current.clone(), layout.clone());
+    pipeline.verify(&archive, manifest)?;
+    let staged = pipeline.stage(&archive, manifest)?;
+    pipeline.apply(&staged)?;
     Ok(())
 }
 
 /// Handles an available update: prompt (unless `automaticallyUpdate`), then
 /// install and report.
-fn run_available<C: HttpClient, P: UpdatePrompter>(
-    updater: &Updater<C>,
+#[allow(clippy::too_many_arguments)]
+fn run_available<S: UpdateSource, P: UpdatePrompter>(
+    source: &S,
     prompter: &P,
     policy: UpdatePolicy,
     language: &str,
-    current: &str,
+    current: &CurrentVersion,
+    layout: &InstallLayout,
     manifest: UpdateManifest,
 ) -> UpdateFlowEvent {
     let lang = resolve_language(language);
@@ -194,7 +269,7 @@ fn run_available<C: HttpClient, P: UpdatePrompter>(
             manifest.version
         );
     } else {
-        let prompt = prompt_in(lang, current, &manifest);
+        let prompt = prompt_in(lang, &current.version, &manifest);
         if !prompter.confirm(&prompt) {
             // No persisted skip: the user is asked again on the next start.
             tracing::debug!(
@@ -206,9 +281,9 @@ fn run_available<C: HttpClient, P: UpdatePrompter>(
             };
         }
     }
-    match install_available(updater, &manifest) {
+    match install_available(source, &manifest, policy, current, layout) {
         Ok(()) => {
-            let install_dir = updater.layout().install_dir.clone();
+            let install_dir = layout.install_dir.clone();
             tracing::info!(
                 "installed Loop4Win {} into {}",
                 manifest.version,
@@ -230,6 +305,44 @@ fn run_available<C: HttpClient, P: UpdatePrompter>(
     }
 }
 
+/// Runs the startup update flow against any [`UpdateSource`].
+///
+/// Check errors are logged only (no dialog) and so are `Disabled` /
+/// `UpToDate` / `NoAsset`; an install failure shows the localized error
+/// dialog.
+fn run_startup_update_with_source<S: UpdateSource, P: UpdatePrompter>(
+    source: &S,
+    prompter: &P,
+    policy: UpdatePolicy,
+    language: &str,
+    current: CurrentVersion,
+    layout: InstallLayout,
+) -> UpdateFlowEvent {
+    match source.check(&policy, &current) {
+        Ok(UpdateCheck::Disabled) => {
+            tracing::debug!("update checks are disabled; skipping the startup check");
+            UpdateFlowEvent::Disabled
+        }
+        Ok(UpdateCheck::UpToDate { latest, .. }) => {
+            tracing::debug!("Loop4Win is up to date (latest: {latest}); nothing to do");
+            UpdateFlowEvent::UpToDate { latest }
+        }
+        Ok(UpdateCheck::NoAsset { version }) => {
+            tracing::warn!("release {version} has no verifiable .zip asset; skipping it");
+            UpdateFlowEvent::NoAsset { version }
+        }
+        Ok(UpdateCheck::Available(manifest)) => run_available(
+            source, prompter, policy, language, &current, &layout, *manifest,
+        ),
+        Err(error) => {
+            // Errors while checking are logged only; no dialog.
+            let message = error.to_string();
+            tracing::warn!("update check failed: {message}");
+            UpdateFlowEvent::Failed { message }
+        }
+    }
+}
+
 /// Runs the startup update flow with injected client and prompter.
 ///
 /// This is the testable body of [`run_startup_update`]: it uses the feed URL
@@ -244,40 +357,15 @@ pub fn run_startup_update_with<C: HttpClient, P: UpdatePrompter>(
     current: CurrentVersion,
     layout: InstallLayout,
 ) -> UpdateFlowEvent {
-    let current_version = current.version.clone();
-    let updater = Updater::new(client, policy, current, layout);
-    match updater.check() {
-        Ok(UpdateCheck::Disabled) => {
-            tracing::debug!("update checks are disabled; skipping the startup check");
-            UpdateFlowEvent::Disabled
-        }
-        Ok(UpdateCheck::UpToDate { latest, .. }) => {
-            tracing::debug!("Loop4Win is up to date (latest: {latest}); nothing to do");
-            UpdateFlowEvent::UpToDate { latest }
-        }
-        Ok(UpdateCheck::NoAsset { version }) => {
-            tracing::warn!("release {version} has no verifiable .zip asset; skipping it");
-            UpdateFlowEvent::NoAsset { version }
-        }
-        Ok(UpdateCheck::Available(manifest)) => run_available(
-            &updater,
-            &prompter,
-            policy,
-            language,
-            &current_version,
-            *manifest,
-        ),
-        Err(error) => {
-            // Errors while checking are logged only; no dialog.
-            let message = error.to_string();
-            tracing::warn!("update check failed: {message}");
-            UpdateFlowEvent::Failed { message }
-        }
-    }
+    let source = UpdaterSource {
+        updater: Updater::new(client, policy, current.clone(), layout.clone()),
+    };
+    run_startup_update_with_source(&source, &prompter, policy, language, current, layout)
 }
 
-/// Runs the startup update flow with the real WinHTTP client and native
-/// message boxes.
+/// Runs the startup update flow with the routed multi-channel update source
+/// (fastest of direct / system / proxy / accelerator, with download fallback)
+/// and native message boxes.
 ///
 /// Called on a background thread [`UPDATE_CHECK_DELAY`] after startup; the
 /// returned event reports what happened, the dialogs have already been shown.
@@ -287,14 +375,8 @@ pub fn run_startup_update(
     current: CurrentVersion,
     layout: InstallLayout,
 ) -> UpdateFlowEvent {
-    run_startup_update_with(
-        WinHttpClient::new(),
-        DialogPrompter,
-        policy,
-        language,
-        current,
-        layout,
-    )
+    let source = RoutedUpdateSource::from_system();
+    run_startup_update_with_source(&source, &DialogPrompter, policy, language, current, layout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,5 +1103,187 @@ mod tests {
         assert_eq!(resolve_language_with("zh-Hans", Some("  ")), Lang::ZhHans);
         assert_eq!(resolve_language_with("zh-Hans", None), Lang::ZhHans);
         assert_eq!(resolve_language_with("klingon", None), Lang::En);
+    }
+
+    // -- Update source seam ------------------------------------------------
+
+    /// A fake [`UpdateSource`] serving a canned check result and archive.
+    struct FakeSource {
+        result: Result<UpdateCheck, String>,
+        archive: Option<Vec<u8>>,
+        downloads: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeSource {
+        fn available(manifest: UpdateManifest, archive: Vec<u8>) -> Self {
+            Self {
+                result: Ok(UpdateCheck::Available(Box::new(manifest))),
+                archive: Some(archive),
+                downloads: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn failing(message: &str) -> Self {
+            Self {
+                result: Err(message.to_string()),
+                archive: None,
+                downloads: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn downloads(&self) -> Vec<String> {
+            self.downloads.lock().expect("downloads lock").clone()
+        }
+    }
+
+    impl UpdateSource for FakeSource {
+        fn check(
+            &self,
+            _policy: &UpdatePolicy,
+            _current: &CurrentVersion,
+        ) -> Result<UpdateCheck, UpdateError> {
+            self.result.clone().map_err(UpdateError::Http)
+        }
+
+        fn download(&self, manifest: &UpdateManifest) -> Result<Vec<u8>, UpdateError> {
+            self.downloads
+                .lock()
+                .expect("downloads lock")
+                .push(manifest.version.clone());
+            self.archive
+                .clone()
+                .ok_or_else(|| UpdateError::Http("no archive".to_string()))
+        }
+    }
+
+    /// A manifest whose digest and size match `archive`.
+    fn verified_manifest(version: &str, archive: &[u8]) -> UpdateManifest {
+        let mut manifest = manifest_for(version);
+        manifest.checksums.zip = sha256_hex(archive);
+        manifest.size = archive.len() as u64;
+        manifest
+    }
+
+    #[test]
+    fn the_source_flow_declines_without_downloading() {
+        let temp = TempDir::new("source-cancel");
+        let layout = fixture_layout(&temp);
+        let archive = new_asset_zip();
+        let manifest = verified_manifest("v0.2.0", &archive);
+        let source = FakeSource::available(manifest, archive);
+        let prompter = FakePrompter::answering(false);
+        let event = run_startup_update_with_source(
+            &source,
+            &prompter,
+            policy(false),
+            "en",
+            CurrentVersion::new("0.1.0", 0),
+            layout.clone(),
+        );
+        assert_eq!(
+            event,
+            UpdateFlowEvent::Declined {
+                version: "v0.2.0".to_string()
+            }
+        );
+        assert_eq!(prompter.prompts().len(), 1, "the user was asked once");
+        assert!(source.downloads().is_empty(), "declining must not download");
+        assert!(prompter.errors().is_empty());
+        assert_eq!(
+            fs::read(layout.install_dir.join(LOOP_APP_EXE)).expect("read exe"),
+            b"old app".to_vec()
+        );
+    }
+
+    #[test]
+    fn the_source_flow_installs_a_verified_archive() {
+        let temp = TempDir::new("source-install");
+        let layout = fixture_layout(&temp);
+        let archive = new_asset_zip();
+        let manifest = verified_manifest("v0.2.0", &archive);
+        let source = FakeSource::available(manifest, archive);
+        let prompter = FakePrompter::answering(true);
+        let event = run_startup_update_with_source(
+            &source,
+            &prompter,
+            policy(false),
+            "en",
+            CurrentVersion::new("0.1.0", 0),
+            layout.clone(),
+        );
+        assert_eq!(
+            event,
+            UpdateFlowEvent::Installed {
+                version: "v0.2.0".to_string(),
+                install_dir: layout.install_dir.clone(),
+            }
+        );
+        assert_eq!(source.downloads(), vec!["v0.2.0".to_string()]);
+        assert!(prompter.errors().is_empty());
+        assert_eq!(
+            fs::read(layout.install_dir.join(LOOP_APP_EXE)).expect("read new exe"),
+            vec![b'N'; 2048]
+        );
+    }
+
+    #[test]
+    fn the_source_flow_shows_an_error_dialog_when_verification_fails() {
+        let temp = TempDir::new("source-badzip");
+        let layout = fixture_layout(&temp);
+        let archive = new_asset_zip();
+        // The manifest promises a digest the served archive does not have.
+        let mut manifest = verified_manifest("v0.2.0", &archive);
+        manifest.checksums.zip = "0".repeat(64);
+        let source = FakeSource::available(manifest, archive);
+        let prompter = FakePrompter::answering(true);
+        let event = run_startup_update_with_source(
+            &source,
+            &prompter,
+            policy(false),
+            "en",
+            CurrentVersion::new("0.1.0", 0),
+            layout.clone(),
+        );
+        let UpdateFlowEvent::Failed { message } = &event else {
+            panic!("expected Failed, got {event:?}");
+        };
+        assert!(message.contains("integrity check"), "{message}");
+        let errors = prompter.errors();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "Update failed");
+        assert_eq!(
+            errors[0].1,
+            format!("Could not install the update: {message}")
+        );
+        assert_eq!(
+            fs::read(layout.install_dir.join(LOOP_APP_EXE)).expect("read exe"),
+            b"old app".to_vec()
+        );
+    }
+
+    #[test]
+    fn the_source_flow_logs_check_errors_without_a_dialog() {
+        let temp = TempDir::new("source-checkerr");
+        let layout = fixture_layout(&temp);
+        let source = FakeSource::failing("routed check failed");
+        let prompter = FakePrompter::answering(true);
+        let event = run_startup_update_with_source(
+            &source,
+            &prompter,
+            policy(false),
+            "en",
+            CurrentVersion::new("0.1.0", 0),
+            layout,
+        );
+        let UpdateFlowEvent::Failed { message } = &event else {
+            panic!("expected Failed, got {event:?}");
+        };
+        assert!(message.contains("routed check failed"), "{message}");
+        assert!(source.downloads().is_empty());
+        assert!(prompter.prompts().is_empty());
+        assert!(
+            prompter.errors().is_empty(),
+            "check errors must not show a dialog"
+        );
     }
 }
