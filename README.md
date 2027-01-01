@@ -1,5 +1,7 @@
 # Loop4Win (Rust port)
 
+**Languages:** **English** | [简体中文](README.zh-Hans.md) | [繁體中文](README.zh-Hant.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md) | [Français](README.fr.md) | [Español](README.es.md) | [Italiano](README.it.md) | [Português (Brasil)](README.pt-BR.md) | [Русский](README.ru.md) | [Polski](README.pl.md) | [Nederlands (België)](README.nl-BE.md) | [العربية](README.ar.md)
+
 A Windows port of [MrKai77/Loop](https://github.com/MrKai77/Loop) written in Rust.
 Window management made elegant: hold a trigger key, move the mouse, arrange windows.
 **Repository:** <https://github.com/exrun/Loop4Win> · **Releases:** <https://github.com/exrun/Loop4Win/releases>
@@ -15,9 +17,8 @@ Window management made elegant: hold a trigger key, move the mouse, arrange wind
 - **Radial menu + window actions** — hold the trigger key (default `RAlt`), move the
   mouse towards a direction or a saved radial slot, release: halves, quarters, thirds,
   maximize, centre, size/cycle, custom frames, stash, next/previous screen, and more.
-- **Preview overlay** — translucent preview of the target frame, custom blur/accent
-  background, padding, corner radius and border settings, multi-monitor and per-monitor
-  DPI aware.
+- **Preview overlay** — flat translucent preview card with a solid accent border,
+  padding, corner radius and border settings, multi-monitor and per-monitor DPI aware.
 - **Keybinds, gestures and automation** — configurable keybinds, title-bar gestures,
   cycle mode, `loop://` URL scheme, named pipe automation API and a CLI (`loop.exe`).
 - **Settings UI** — flat visual-refresh eight-tab settings window with instant save
@@ -79,13 +80,18 @@ Uninstall from `%LOCALAPPDATA%\Programs\Loop4Win` (or Windows Installed apps):
 
 ```powershell
 pwsh -NoProfile -File uninstall.ps1          # removes program, shortcut, PATH entry, loop://, autostart; keeps %APPDATA%\Loop4Win
-pwsh -NoProfile -File uninstall.ps1 -Purge   # also removes settings/state/logs/updates (and legacy %LOCALAPPDATA%\Loop4Win)
+pwsh -NoProfile -File uninstall.ps1 -Purge   # also removes settings/state/logs/updates (and legacy %LOCALAPPDATA%\Loop)
 ```
 
-Upgrading from earlier layouts (`%APPDATA%\Loop4Win\app`, `%LOCALAPPDATA%\Programs\Loop4Win`)
-is handled: the installer/installer exe stops the old daemon, migrates `loop://` and
-autostart entries to the new path, and the app copies a legacy
-`%LOCALAPPDATA%\Loop4Win\ui-state.json` once on first launch. Running
+Upgrading from earlier builds is handled: the installer stops the old daemon, migrates
+`loop://` and login-autostart entries that point into legacy install locations
+(`%APPDATA%\Loop`, `%APPDATA%\Loop\app`, `%LOCALAPPDATA%\Programs\LoopWindows`,
+`%LOCALAPPDATA%\Programs\Loop`), and preserves existing settings. On first launch, if
+`%APPDATA%\Loop4Win\settings.json` does not exist yet, the app copies `settings.json`,
+`ui-state.json` and `stash-state.json` from the legacy `%APPDATA%\Loop` root without
+overwriting existing files; `%LOCALAPPDATA%\Loop\ui-state.json` is also copied once
+when the new UI state is absent. The legacy directories themselves are left untouched
+(`uninstall.ps1 -Purge` removes the legacy `%LOCALAPPDATA%\Loop` local data). Running
 `target\release\Loop4Win.exe` directly during development still uses the same
 `%APPDATA%\Loop4Win` data root; set Medium integrity on the project/target tree once
 (`icacls . /setintegritylevel "(OI)(CI)M"` and `icacls target /setintegritylevel "(OI)(CI)M" /T`)

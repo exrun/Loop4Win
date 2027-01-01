@@ -144,13 +144,13 @@ original values afterwards.
 
 ## 6. Publication
 
-- [ ] Create/push repository `https://github.com/exrun/Loop4Win` (default branch `main`), with `Cargo.lock`, `CHANGELOG.md`, `README.md`, `docs/`, `assets/icon.ico`, `scripts/`, `crates/` committed and `target/`, `dist/`, `.pi/` ignored.
-- [ ] Tag `v0.1.0` and publish a GitHub Release; upload both
-      `Loop4Win-0.1.0.zip` and `Loop4WinSetup-0.1.0.exe` and put their `sha256:`
-      values into the asset `digest` fields:
-      zip `sha256:e484f913c37945c47e7653eefc0bc8faeb50e0b13752c23badcc3c0a7f6c8e46`,
-      exe `sha256:a42cc07835c85036a9e2ce06911a2727acbacb9409b9c000aede4e8656a66155`.
-- [ ] Confirm the update feed default points at `exrun/Loop4Win`
+- [x] Create/push repository `https://github.com/exrun/Loop4Win` (default branch `main`), with `Cargo.lock`, `CHANGELOG.md`, `README.md`, `docs/`, `assets/icon.ico`, `scripts/`, `crates/` committed and `target/`, `dist/`, `.pi/` ignored.
+- [x] Tag `v0.1.0` and publish a GitHub Release; upload both
+      `Loop4Win-0.1.0.zip` and `Loop4WinSetup-0.1.0.exe` and confirm the GitHub-computed
+      `sha256:` asset digests:
+      zip `sha256:e4dbdb77caf2a55d649961918d0f303777dbc6e142db77dbaadfc90ce7b85311`,
+      exe `sha256:ef6f347064913ddb70c943a7afbffd6284f31b447f33df71b95957b8ee20959b`.
+- [x] Confirm the update feed default points at `exrun/Loop4Win`
       (`crates/loop-app/src/updater.rs`), or override `LOOP_UPDATE_FEED_URL` for forks.
 - [ ] After pushing, verify a fresh `git clone` on Windows passes
       `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
